@@ -1,0 +1,68 @@
+[Unit]
+Description=Syncthing: syncs Hausvogt's notes vault with the owner's devices
+After=network-online.target @APP@-nft.service
+Wants=network-online.target
+
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=syncthing
+Group=syncthing
+WorkingDirectory=/var/lib/syncthing
+StateDirectory=syncthing
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/syncthing
+Environment=STNOUPGRADE=1
+# The GUI and its API stay on loopback; the firewall lets only syncthing and root reach port 8384.
+ExecStart=/usr/bin/syncthing serve --home=/var/lib/syncthing --no-browser --no-restart --no-default-folder --gui-address=127.0.0.1:8384 --logflags=0
+Restart=on-failure
+RestartSec=10s
+
+# Default ACLs on the vault give new notes to @APP@ and syncthing only.
+UMask=0007
+MemoryMax=1G
+TasksMax=128
+LimitCORE=0
+LogLevelMax=info
+LogNamespace=@APP@
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateMounts=yes
+PrivateUsers=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+KeyringMode=private
+RemoveIPC=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# AF_NETLINK lists network interfaces for LAN discovery.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+TemporaryFileSystem=/dev/shm
+ReadWritePaths=/var/lib/syncthing /var/lib/@APP@-vault
+ReadOnlyPaths=-/dev/shm
+InaccessiblePaths=-/etc/@APP@ -/var/lib/@APP@ -/var/lib/ollama -/var/lib/protonbridge -/var/lib/signal -/run/lock -/run/user -/run/dbus -/run/docker.sock -/run/containerd -/run/podman
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Hausvogt egress proxy listener
+
+[Socket]
+ListenStream=127.0.0.1:18765
+FileDescriptorName=egress-proxy
+Service=egress-proxy.service
+
+[Install]
+WantedBy=sockets.target

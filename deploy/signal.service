@@ -1,0 +1,73 @@
+[Unit]
+Description=signal-cli JSON-RPC daemon for Hausvogt's end-to-end encrypted chat
+After=network-online.target @APP@-nft.service
+Wants=network-online.target
+
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=signal
+Group=signal
+# SIGNAL_ACCOUNT holds the bot's own registered number; it is not a secret.
+EnvironmentFile=/etc/@APP@/signal.env
+WorkingDirectory=/var/lib/signal
+StateDirectory=signal
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/signal
+Environment=XDG_DATA_HOME=/var/lib/signal
+Environment=XDG_CONFIG_HOME=/var/lib/signal/.config
+Environment=XDG_CACHE_HOME=/var/lib/signal/.cache
+Environment=PATH=/usr/bin:/bin
+# Keep message text out of the journal, and don't download what strangers send the bot.
+ExecStart=/usr/local/bin/signal-cli --scrub-log -a ${SIGNAL_ACCOUNT} daemon --tcp 127.0.0.1:19500 \
+    --no-receive-stdout --ignore-attachments --ignore-stories --ignore-avatars --ignore-stickers
+Restart=on-failure
+RestartSec=10s
+
+SocketBindAllow=ipv4:tcp:19500
+SocketBindDeny=any
+UMask=0077
+MemoryMax=1G
+TasksMax=128
+LimitCORE=0
+LogLevelMax=info
+LogNamespace=@APP@
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateMounts=yes
+PrivateUsers=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+KeyringMode=private
+RemoveIPC=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+TemporaryFileSystem=/dev/shm
+ReadWritePaths=/var/lib/signal
+ReadOnlyPaths=-/dev/shm
+InaccessiblePaths=-/etc/@APP@ -/var/lib/@APP@ -/var/lib/@APP@-vault -/var/lib/syncthing -/var/lib/ollama -/var/lib/protonbridge -/run/lock -/run/user -/run/dbus -/run/docker.sock -/run/containerd -/run/podman
+
+[Install]
+WantedBy=multi-user.target

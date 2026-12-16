@@ -1,0 +1,88 @@
+[Unit]
+Description=Ollama local LLM server (Hausvogt)
+After=network.target @APP@-nft.service
+
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=ollama
+Group=ollama
+WorkingDirectory=/var/lib/ollama
+StateDirectory=ollama
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/ollama
+Environment=OLLAMA_HOST=127.0.0.1:11434
+Environment=OLLAMA_KEEP_ALIVE=-1
+Environment=OLLAMA_CONTEXT_LENGTH=16384
+Environment=OLLAMA_FLASH_ATTENTION=1
+Environment=OLLAMA_KV_CACHE_TYPE=q8_0
+Environment=OLLAMA_GPU_OVERHEAD=0
+Environment=OLLAMA_MODELS=/var/lib/ollama/models
+ExecStart=/opt/ollama/bin/ollama serve
+Restart=on-failure
+RestartSec=5s
+
+IPAddressDeny=any
+IPAddressAllow=localhost
+SocketBindAllow=ipv4:tcp:11434
+# Ollama starts llama-server on a random high port it picks itself (seen up to 63066).
+SocketBindAllow=ipv4:tcp:32768-65535
+SocketBindDeny=any
+UMask=0077
+MemoryHigh=24G
+MemoryMax=25G
+MemorySwapMax=0
+TasksMax=256
+LimitCORE=0
+LogLevelMax=info
+LogNamespace=@APP@
+
+# GPU device access (CUDA requires /dev/nvidia* and JIT/exec mappings)
+PrivateDevices=no
+DevicePolicy=closed
+# DeviceAllow does not expand globs; list every node (nvidia0 is the GPU itself).
+DeviceAllow=/dev/nvidia0 rw
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia-uvm rw
+DeviceAllow=/dev/nvidia-uvm-tools rw
+DeviceAllow=/dev/nvidia-modeset rw
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateMounts=yes
+PrivateUsers=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# No ProcSubset=pid: libcuda reads /proc/driver/nvidia.
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+KeyringMode=private
+RemoveIPC=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# AF_UNIX is required for CUDA abstract unix sockets (@cuda-uvmfd-*).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# PrivateDevices=no exposes /dev, so isolate POSIX shm explicitly.
+TemporaryFileSystem=/dev/shm
+ReadWritePaths=/var/lib/ollama
+ReadOnlyPaths=/tmp /var/tmp
+InaccessiblePaths=-/etc/@APP@ -/var/lib/@APP@ -/var/lib/@APP@-vault -/var/lib/syncthing -/var/lib/protonbridge -/run/lock -/run/user -/run/dbus -/run/docker.sock -/run/containerd -/run/podman
+
+[Install]
+WantedBy=multi-user.target

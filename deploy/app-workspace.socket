@@ -1,0 +1,13 @@
+[Unit]
+Description=Hausvogt workspace Unix socket
+
+[Socket]
+ListenStream=/var/lib/@APP@-workspace/workspace.sock
+SocketUser=@APP@-ws
+SocketGroup=@APP@
+SocketMode=0660
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

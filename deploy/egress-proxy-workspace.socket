@@ -1,0 +1,8 @@
+[Unit]
+Description=Hausvogt workspace egress proxy listener
+ConditionPathExists=/etc/@APP@/workspace.env
+
+[Socket]
+ListenStream=127.0.0.1:18766
+FileDescriptorName=workspace-proxy
+Service=egress-proxy.service
