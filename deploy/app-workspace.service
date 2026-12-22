@@ -1,0 +1,65 @@
+[Unit]
+Description=Hausvogt isolated workspace for text files and web reading
+Requires=@APP@-nft.service @APP@-workspace.socket
+Wants=egress-proxy.service
+After=@APP@-nft.service egress-proxy.service
+
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=@APP@-ws
+Group=@APP@-ws
+Environment=WORKSPACE_STATE_DIR=/var/lib/@APP@-workspace
+EnvironmentFile=-/etc/@APP@/workspace.env
+ExecStart=/opt/@APP@/current/.venv/bin/python -IB -m hausvogt.workspace_service
+Restart=on-failure
+RestartSec=5s
+
+# nftables limits this address to the workspace proxy's TCP port.
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+SocketBindDeny=any
+UMask=0077
+MemoryMax=128M
+TasksMax=24
+LimitCORE=0
+LogLevelMax=info
+LogNamespace=@APP@
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateMounts=yes
+PrivateUsers=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+KeyringMode=private
+RemoveIPC=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# The Unix listener is inherited from systemd. Only new IPv4 sockets are needed.
+RestrictAddressFamilies=AF_INET
+TemporaryFileSystem=/dev/shm
+ReadWritePaths=/var/lib/@APP@-workspace/files
+ReadOnlyPaths=/tmp /var/tmp -/dev/shm
+InaccessiblePaths=-/etc/@APP@ -/var/lib/@APP@ -/var/lib/@APP@-vault -/var/lib/protonbridge -/var/lib/signal -/var/lib/syncthing -/var/lib/ollama -/run/lock -/run/user -/run/dbus -/run/docker.sock -/run/containerd -/run/podman

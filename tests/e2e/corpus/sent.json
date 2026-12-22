@@ -1,0 +1,17 @@
+[
+  {"id":"sent-01","to":"Morgan Chen <morgan@studio.test>","subject":"Re: Q3 board packet","body":"Hi Morgan,\n\nThe revised table is in the packet. The margin note is still open. I’ll check it against Finance’s sheet before lunch.\n\nThanks,\nAlex"},
+  {"id":"sent-02","to":"Sam Patel <sam@studio.test>","subject":"Re: Design review","body":"Hi Sam,\n\nThursday at 2 works for me. Could you bring the mobile screenshots? I’d like to start there.\n\nThanks,\nAlex"},
+  {"id":"sent-03","to":"Nadia Ross <nadia@studio.test>","subject":"Re: On-call handoff","body":"Hi Nadia,\n\nI’ve got the pager through Friday. The queue is clear and I’ll keep an eye on checkout after the deploy.\n\nThanks,\nAlex"},
+  {"id":"sent-04","to":"Priya Shah <priya@studio.test>","subject":"Re: Launch notes","body":"Hi Priya,\n\nThe rollout section looks good. I left one comment on the rollback timing. Could you check that against the runbook?\n\nThanks,\nAlex"},
+  {"id":"sent-05","to":"Lee Ortiz <lee@press.test>","subject":"Re: Print samples","body":"Hi Lee,\n\nThe matte sample is the one we want. Please hold the order until I send the PO on Tuesday.\n\nThanks,\nAlex"},
+  {"id":"sent-06","to":"Eli Brooks <eli@studio.test>","subject":"Re: Reporting handoff","body":"Hi Eli,\n\nDana will take the weekly report. I’ll walk her through the checklist tomorrow and send you any open items.\n\nThanks,\nAlex"},
+  {"id":"sent-07","to":"Casey Park <casey@partner.test>","subject":"Re: Workshop outline","body":"Hi Casey,\n\nLet’s keep the demo and leave 15 minutes for questions. I’ll send the attendee count once registrations close.\n\nThanks,\nAlex"},
+  {"id":"sent-08","to":"Morgan Chen <morgan@studio.test>","subject":"Re: Forecast question","body":"Hi Morgan,\n\nThe difference is from two renewals that shifted into January. I’ve added a note beside the forecast.\n\nThanks,\nAlex"},
+  {"id":"sent-09","to":"Facilities <facilities@studio.test>","subject":"Re: Cedar room screen","body":"Hi team,\n\nThe screen worked this morning after a restart. Could you leave the spare adapter in Cedar through Thursday?\n\nThanks,\nAlex"},
+  {"id":"sent-10","to":"Riley <riley@studio.test>","subject":"Re: Delivery for Alex","body":"Hi Riley,\n\nI picked up the package just now. Please put any other deliveries on the shelf by my desk.\n\nThanks,\nAlex"},
+  {"id":"sent-11","to":"Sam Patel <sam@studio.test>","subject":"Re: Keyboard navigation","body":"Hi Sam,\n\nI can reproduce the focus issue in Safari. I’ll add the steps to the ticket and send it back to you this afternoon.\n\nThanks,\nAlex"},
+  {"id":"sent-12","to":"Nadia Ross <nadia@studio.test>","subject":"Re: Incident review","body":"Hi Nadia,\n\nI filled in the timeline through 04:12. Could you add the queue graphs before the review?\n\nThanks,\nAlex"},
+  {"id":"sent-13","to":"Dana <dana@studio.test>","subject":"Re: Report schedule","body":"Hi Dana,\n\nWednesday morning works. I’ll share the template before we meet so we can spend the time on exceptions.\n\nThanks,\nAlex"},
+  {"id":"sent-14","to":"Priya Shah <priya@studio.test>","subject":"Re: Partner announcement","body":"Hi Priya,\n\nThe partner approved the wording. Please schedule it for Tuesday morning and copy me on the final proof.\n\nThanks,\nAlex"},
+  {"id":"sent-15","to":"Morgan Chen <morgan@studio.test>","subject":"Re: Weekly priorities","body":"Hi Morgan,\n\nI’ll finish the dashboard review first, then pick up the workshop prep. I’ll flag anything that affects Friday’s deadline.\n\nThanks,\nAlex"}
+]

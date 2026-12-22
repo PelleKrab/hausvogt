@@ -1,0 +1,61 @@
+[Unit]
+Description=Hausvogt HTTPS CONNECT egress proxy
+
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=exec
+DynamicUser=yes
+Sockets=egress-proxy.socket egress-proxy-workspace.socket
+# Extra HTTPS hosts, such as calendar feed servers. Read by systemd as root; holds no secrets.
+EnvironmentFile=-/etc/@APP@/egress.env
+EnvironmentFile=-/etc/@APP@/workspace.env
+ExecStart=/usr/bin/python3 -IB /opt/@APP@/current/egress-proxy.py
+Restart=on-failure
+RestartSec=5s
+
+SocketBindDeny=any
+UMask=0077
+MemoryMax=128M
+TasksMax=32
+LimitCORE=0
+LogLevelMax=info
+LogNamespace=@APP@
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateMounts=yes
+PrivateUsers=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+KeyringMode=private
+RemoveIPC=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+TemporaryFileSystem=/dev/shm
+ReadOnlyPaths=/tmp /var/tmp -/dev/shm
+InaccessiblePaths=-/etc/@APP@ -/var/lib/@APP@ -/var/lib/@APP@-vault -/var/lib/syncthing -/run/lock -/run/user -/run/dbus -/run/docker.sock -/run/containerd -/run/podman
+
+[Install]
+WantedBy=multi-user.target

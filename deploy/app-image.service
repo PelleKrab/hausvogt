@@ -1,0 +1,78 @@
+[Unit]
+Description=Hausvogt FLUX image server
+BindsTo=@APP@-nft.service
+After=@APP@-nft.service ollama.service
+Conflicts=ollama.service
+
+[Service]
+Type=exec
+User=flux
+Group=flux
+WorkingDirectory=/opt/@APP@/flux
+RuntimeDirectory=hausvogt-image
+RuntimeDirectoryMode=0755
+Environment=CUDA_CACHE_DISABLE=1
+ExecStart=/opt/@APP@/flux/sd-server --listen-ip 127.0.0.1 --listen-port 12345 \
+    --diffusion-model flux-2-klein-4b-Q4_K_M.gguf --llm Qwen3-4B-Q4_K_M.gguf \
+    --vae flux2-vae.safetensors --backend diffusion=cuda0,te=cpu,vae=cuda0 \
+    --params-backend diffusion=cuda0,te=cpu,vae=cpu --max-vram cuda0=6 --vae-tiling \
+    --steps 4 --cfg-scale 1.0 --sampling-method euler --no-media-view --disable-image-metadata
+ExecStartPost=/usr/bin/install -m 0644 /dev/null /run/hausvogt-image/enabled
+TimeoutStopSec=30s
+
+IPAddressDeny=any
+IPAddressAllow=localhost
+SocketBindAllow=ipv4:tcp:12345
+SocketBindDeny=any
+UMask=0077
+MemoryHigh=18G
+MemoryMax=22G
+MemorySwapMax=0
+TasksMax=256
+LimitCORE=0
+LogLevelMax=info
+LogNamespace=@APP@
+
+# GPU device access (CUDA requires /dev/nvidia* and JIT/exec mappings)
+PrivateDevices=no
+DevicePolicy=closed
+# DeviceAllow does not expand globs; list every node (nvidia0 is the GPU itself).
+DeviceAllow=/dev/nvidia0 rw
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia-uvm rw
+DeviceAllow=/dev/nvidia-uvm-tools rw
+DeviceAllow=/dev/nvidia-modeset rw
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateMounts=yes
+PrivateUsers=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# No ProcSubset=pid: libcuda reads /proc/driver/nvidia.
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+KeyringMode=private
+RemoveIPC=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# AF_UNIX is required for CUDA abstract unix sockets (@cuda-uvmfd-*).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# PrivateDevices=no exposes /dev, so isolate POSIX shm explicitly.
+TemporaryFileSystem=/dev/shm
+ReadOnlyPaths=/tmp /var/tmp
+InaccessiblePaths=-/var/lib/ollama -/var/lib/signal -/etc/@APP@ -/var/lib/@APP@ -/var/lib/@APP@-vault -/var/lib/syncthing -/var/lib/protonbridge -/run/lock -/run/user -/run/dbus -/run/docker.sock -/run/containerd -/run/podman

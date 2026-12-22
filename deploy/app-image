@@ -1,0 +1,74 @@
+#!/bin/bash
+set -euo pipefail
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+unit=@APP@-image.service
+if (( EUID != 0 )) || (( $# != 1 )); then
+    printf 'Usage: sudo @APP@-image on|off|status\n' >&2
+    exit 2
+fi
+
+exec 9>/run/@APP@-image.lock
+flock 9
+
+local_curl() {
+    curl --disable --noproxy '*' -fsS --max-time 5 "$@"
+}
+
+gemma() {
+    local timeout="$1" keep_alive="$2"
+    local_curl --max-time "$timeout" -o /dev/null \
+        -H 'Content-Type: application/json' \
+        -d "{\"model\":\"gemma4:26b\",\"keep_alive\":$keep_alive}" \
+        http://127.0.0.1:11434/api/generate
+}
+
+restore_gemma() {
+    # Wait for FLUX and its CUDA context to exit before reloading Gemma.
+    systemctl stop "$unit" || return
+    systemctl start ollama.service || return
+    local_curl --retry 15 --retry-connrefused --retry-delay 1 -o /dev/null \
+        http://127.0.0.1:11434/api/version || return
+    gemma 240 -1
+}
+
+case "$1" in
+    on)
+        if systemctl is-active --quiet "$unit"; then
+            printf 'Image mode is on.\n'
+            exit 0
+        fi
+        if [[ ! -x /opt/@APP@/flux/sd-server ]]; then
+            printf 'Install FLUX with deploy/install.sh --flux first.\n' >&2
+            exit 1
+        fi
+        if systemctl is-active --quiet ollama.service; then
+            gemma 120 0
+        fi
+        # Stopping Ollama prevents scheduled jobs and the gateway from reloading it.
+        trap 'restore_gemma || printf "Could not restore Gemma. Run sudo @APP@-image off to retry.\n" >&2' EXIT
+        trap 'exit 1' INT TERM
+        systemctl stop ollama.service
+        systemctl start "$unit"
+        local_curl --retry 30 --retry-connrefused --retry-delay 1 --retry-max-time 45 -o /dev/null \
+            http://127.0.0.1:12345/v1/models
+        trap - EXIT INT TERM
+        printf 'Image mode is on.\n'
+        ;;
+    off)
+        restore_gemma
+        printf 'Image mode is off. Gemma is loaded.\n'
+        ;;
+    status)
+        if systemctl is-active --quiet "$unit"; then
+            printf 'Image mode is on.\n'
+        else
+            printf 'Image mode is off.\n'
+        fi
+        ;;
+    *)
+        printf 'Usage: sudo @APP@-image on|off|status\n' >&2
+        exit 2
+        ;;
+esac

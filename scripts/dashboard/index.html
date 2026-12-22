@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hausvogt model dashboard</title>
+<style>
+:root { color-scheme: dark; --background: #101517; --panel: #171e21; --border: #303b3e;
+  --text: #e4eeed; --muted: #a7b8b8; --mint: #77dfc0; --blue: #91b6ff; --gold: #f2bf7d;
+  font: 15px/1.45 system-ui,sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--background); color: var(--text); }
+main { max-width: 1320px; margin: auto; padding: clamp(16px,4vw,48px); }
+header { display: flex; gap: 20px; align-items: end; justify-content: space-between;
+  flex-wrap: wrap; padding-bottom: 22px; border-bottom: 1px solid var(--border); }
+h1,h2,h3,p { margin: 0; }
+h1 { font-size: clamp(1.8rem,5vw,3rem); letter-spacing: -.045em; }
+h2 { margin: 24px 0 10px; font-size: 1.15rem; }
+h3 { font-size: .95rem; }
+.status, label, .summary, .legend, .chart text, .chart-empty, th { color: var(--muted); }
+select { background: var(--panel); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 8px; margin-left: 5px; font: inherit; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,335px),1fr)); gap: 12px; }
+.requests { grid-template-columns: repeat(auto-fit,minmax(min(100%,420px),1fr)); }
+.panel { min-width: 0; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 10px; padding: 14px; }
+.summary { margin: 4px 0 6px; font-variant-numeric: tabular-nums; }
+.legend { display: flex; gap: 13px; flex-wrap: wrap; font-size: .83rem; min-height: 1.3rem; }
+.legend span::before { content: ""; background: var(--series-color); display: inline-block;
+  width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+.chart { width: 100%; display: block; overflow: visible; }
+.chart text { fill: currentColor; font-family: system-ui,sans-serif; }
+.chart-empty { display: grid; place-items: center; text-align: center; min-height: 150px; }
+.tuning { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  margin: 0; font: .86rem/1.55 ui-monospace,monospace; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th,td { padding: 6px 5px; text-align: right; white-space: nowrap; }
+th { font-weight: 500; }
+th:first-child,td:first-child { text-align: left; }
+tbody tr { border-top: 1px solid var(--border); }
+.table-wrap { overflow-x: auto; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><h1>Hausvogt model dashboard</h1><p class="status" id="status" role="status">Loading metrics…</p></div>
+  <label for="range">Time range
+    <select id="range"><option value="15">15 min</option><option value="60">1 h</option>
+      <option value="360">6 h</option><option value="1440">24 h</option></select>
+  </label>
+</header>
+
+<h2>Ollama and Hausvogt requests</h2>
+<div class="grid requests">
+  <section class="panel"><h3>Generation speed · tokens/s</h3><p class="summary" id="generation-summary"></p><div id="generation"></div></section>
+  <section class="panel"><h3>Prompt processing · tokens/s</h3><p class="summary" id="prompt-summary"></p><div id="prompt"></div></section>
+  <section class="panel"><h3>Prompt cache · tokens</h3><p class="summary" id="cache-summary"></p><div id="cache"></div></section>
+  <section class="panel"><h3>Request and turn latency · seconds</h3><div id="latency"></div></section>
+  <section class="panel"><h3>Draft acceptance · %</h3><div id="acceptance"></div></section>
+  <section class="panel"><h3>Mean accepted draft length · tokens</h3><div id="draft-length"></div></section>
+</div>
+
+<h2>GPU</h2>
+<div class="grid">
+  <section class="panel"><h3>VRAM · MiB</h3><div id="vram"></div></section>
+  <section class="panel"><h3>Utilization · %</h3><div id="utilization"></div></section>
+  <section class="panel"><h3>Temperature · °C</h3><div id="temperature"></div></section>
+  <section class="panel"><h3>Power draw · W</h3><div id="power"></div></section>
+  <section class="panel"><h3>SM clocks · MHz</h3><div id="clock"></div></section>
+</div>
+
+<h2>Service RAM</h2>
+<div class="panel table-wrap"><table>
+  <thead><tr><th scope="col">Service</th><th scope="col">Current</th><th scope="col">Peak</th><th scope="col">Limit</th></tr></thead>
+  <tbody id="ram"></tbody>
+</table></div>
+
+<h2>Ollama tuning</h2>
+<div class="panel"><pre class="tuning" id="tuning">n/a</pre></div>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const colors = ['#77dfc0', '#91b6ff', '#f2bf7d'];
+const number = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
+const timeLabel = new Intl.DateTimeFormat(undefined, {hour: '2-digit', minute: '2-digit'});
+const hoverTime = new Intl.DateTimeFormat(undefined, {dateStyle: 'short', timeStyle: 'medium'});
+const svgNS = 'http://www.w3.org/2000/svg';
+
+function svg(parent, tag, attrs, label) {
+  const node = document.createElementNS(svgNS, tag);
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+  if (label) node.textContent = label;
+  parent.append(node);
+  return node;
+}
+
+function series(rows, key, label, factor = 1) {
+  return {label, points: rows.filter(row => Number.isFinite(row[key])).map(row => [row.ts, row[key] * factor])};
+}
+
+function chart(id, data, datasets, {lines = false, ceiling = 0} = {}) {
+  const host = byId(id);
+  const panel = host.closest('section');
+  host.replaceChildren();
+  if (!datasets.some(set => set.points.length)) {
+    const empty = document.createElement('div');
+    empty.className = 'chart-empty';
+    empty.textContent = 'No samples in this range';
+    host.append(empty);
+    return;
+  }
+
+  let top = ceiling;
+  for (const set of datasets) for (const [, value] of set.points) top = Math.max(top, value);
+  if (top === 0) top = 1;
+  const width = Math.max(265, Math.floor(host.clientWidth));
+  const height = 160;
+  const left = 50;
+  const right = width - 14;
+  const bottom = height - 26;
+  const x = ts => Math.max(left, Math.min(right, left + (right - left) * (ts - data.start) / (data.end - data.start)));
+  const y = value => bottom - (bottom - 12) * value / top;
+  const plot = svg(host, 'svg', {class: 'chart', viewBox: `0 0 ${width} ${height}`, role: 'img',
+    'aria-label': panel.querySelector('h3').textContent});
+
+  for (let i = 0; i <= 4; i++) {
+    const value = i * top / 4;
+    svg(plot, 'line', {x1: left, x2: right, y1: y(value), y2: y(value), stroke: '#303b3e'});
+    svg(plot, 'text', {x: left - 6, y: y(value) + 4, 'text-anchor': 'end', 'font-size': 10},
+      number.format(value));
+  }
+  const tickCount = width < 380 ? 3 : 4;
+  for (let i = 0; i <= tickCount; i++) {
+    const ts = data.start + (data.end - data.start) * i / tickCount;
+    svg(plot, 'text', {x: x(ts), y: height - 6, 'text-anchor': i === tickCount ? 'end' : 'middle',
+      'font-size': 10}, timeLabel.format(ts / 1000));
+  }
+
+  const legend = document.createElement('div');
+  legend.className = 'legend';
+  datasets.forEach(({label, points}, index) => {
+    const color = colors[index];
+    if (lines && points.length > 1) {
+      svg(plot, 'polyline', {points: points.map(([ts, value]) => `${x(ts)},${y(value)}`).join(' '),
+        stroke: color, fill: 'none', 'stroke-width': 1.7});
+    } else {
+      for (const [ts, value] of points) {
+        const point = svg(plot, 'circle', {cx: x(ts), cy: y(value), r: 3, fill: color});
+        svg(point, 'title', {}, `${label} · ${number.format(value)} · ${hoverTime.format(ts / 1000)}`);
+      }
+    }
+    const key = document.createElement('span');
+    key.style.setProperty('--series-color', color);
+    key.textContent = label;
+    legend.append(key);
+  });
+  host.append(legend);
+}
+
+function render(data) {
+  const {requests, speed, cache, gpu} = data;
+  for (const [id, key] of [['generation', 'generation_tps'], ['prompt', 'prompt_tps']]) {
+    const {median, p90} = speed[key];
+    byId(id + '-summary').textContent = median === null ? 'Median — · p90 —' :
+      `Median ${number.format(median)} · p90 ${number.format(p90)}`;
+    chart(id, data, [series(requests, key, 'Per request')]);
+  }
+  const total = cache.full + cache.reused + cache.uncached;
+  byId('cache-summary').textContent = total ?
+    `Full reprocessing ${number.format(100 * cache.full / total)}% (${cache.full}) · Reused ${number.format(100 * cache.reused / total)}% (${cache.reused})` +
+      (cache.uncached ? ` · Zero cached ${number.format(100 * cache.uncached / total)}% (${cache.uncached})` : '') :
+    'No cache decisions in this range';
+  chart('cache', data, [series(requests, 'cached_tokens', 'Cached tokens'), series(requests, 'prompt_tokens', 'Prompt tokens')]);
+  chart('acceptance', data, [series(requests, 'draft_acceptance', 'Per request', 100)], {ceiling: 100});
+  chart('draft-length', data, [series(requests, 'draft_mean_length', 'Per request')]);
+  chart('latency', data, [series(data.request_latency, 'request_seconds', 'Ollama API'),
+    series(data.turn_latency, 'turn_seconds', 'Hausvogt turn')]);
+
+  chart('vram', data, [series(gpu, 'memory.used', 'Used'), series(gpu, 'memory.total', 'Total')], {lines: true});
+  for (const [id, key, label, ceiling] of [
+    ['utilization', 'utilization.gpu', 'Utilization', 100], ['temperature', 'temperature.gpu', 'Temperature', 0],
+    ['power', 'power.draw', 'Power draw', 0], ['clock', 'clocks.sm', 'SM clock', 0],
+  ]) chart(id, data, [series(gpu, key, label)], {lines: true, ceiling});
+
+  byId('ram').replaceChildren();
+  const appUnit = data.app || 'hausvogt';
+  for (const unit of ['ollama', appUnit, 'protonbridge', 'signal', 'egress-proxy', 'model-gateway']) {
+    const row = byId('ram').insertRow();
+    row.insertCell().textContent = unit;
+    const values = data.ram[unit] || {};
+    for (const field of ['current', 'peak', 'max']) {
+      const value = values[field];
+      row.insertCell().textContent = value === null ? 'Unlimited' : Number.isFinite(value) ?
+        (value >= 2 ** 30 ? number.format(value / 2 ** 30) + ' GiB' : number.format(value / 2 ** 20) + ' MiB') : 'n/a';
+    }
+  }
+  byId('tuning').textContent = data.tuning;
+  const sources = {direct: 'Direct journal', sudo: 'Journal via sudo', waiting: 'Waiting for journal', unavailable: 'Journal unavailable'};
+  byId('status').textContent = `${sources[data.journal_source]} · Updated ${new Date(data.end / 1000).toLocaleTimeString()}`;
+}
+
+let pending;
+let lastData;
+let timer;
+async function refresh() {
+  if (pending) pending.abort();
+  clearTimeout(timer);
+  const request = new AbortController();
+  pending = request;
+  try {
+    const response = await fetch('/api/metrics?minutes=' + byId('range').value, {signal: request.signal});
+    if (!response.ok) throw new Error('metrics unavailable');
+    const data = await response.json();
+    if (!request.signal.aborted) {
+      lastData = data;
+      render(data);
+    }
+  } catch {
+    if (!request.signal.aborted) byId('status').textContent = 'Unable to refresh metrics';
+  } finally {
+    if (pending === request) {
+      pending = null;
+      timer = setTimeout(refresh, 5000);
+    }
+  }
+}
+byId('range').addEventListener('change', refresh);
+window.addEventListener('resize', () => { if (lastData) render(lastData); });
+refresh();
+</script>
+</body>
+</html>

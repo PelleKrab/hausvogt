@@ -1,0 +1,75 @@
+[Unit]
+Description=Proton Mail Bridge headless IMAP service (Hausvogt)
+After=network-online.target @APP@-nft.service
+Wants=network-online.target
+
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=protonbridge
+Group=protonbridge
+WorkingDirectory=/var/lib/protonbridge
+StateDirectory=protonbridge protonbridge/tmp
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/protonbridge
+Environment=TMPDIR=/var/lib/protonbridge/tmp
+Environment=GNUPGHOME=/var/lib/protonbridge/.gnupg
+Environment=PASSWORD_STORE_DIR=/var/lib/protonbridge/.password-store
+Environment=XDG_CONFIG_HOME=/var/lib/protonbridge/.config
+Environment=XDG_DATA_HOME=/var/lib/protonbridge/.local/share
+Environment=XDG_CACHE_HOME=/var/lib/protonbridge/.cache
+ExecStart=/usr/bin/protonmail-bridge --noninteractive
+Restart=on-failure
+RestartSec=10s
+
+SocketBindAllow=ipv4:tcp:1143
+SocketBindAllow=ipv4:tcp:1025
+SocketBindDeny=any
+UMask=0077
+# Bridge caches a full mailbox sync: OOM-killed at a 1G cap after ~37h, then stalled by
+# throttling at 1.7G under a 1.5G soft limit after ~5h. Leave it room.
+MemoryHigh=3584M
+MemoryMax=4G
+TasksMax=128
+LimitCORE=0
+LogLevelMax=info
+LogNamespace=@APP@
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateMounts=yes
+PrivateUsers=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# No ProcSubset=pid: Bridge reads /proc/stat and files an error report hourly without it.
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+KeyringMode=private
+RemoveIPC=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+TemporaryFileSystem=/dev/shm
+ReadWritePaths=/var/lib/protonbridge
+ReadOnlyPaths=-/dev/shm
+InaccessiblePaths=-/etc/@APP@ -/var/lib/@APP@ -/var/lib/@APP@-vault -/var/lib/syncthing -/var/lib/ollama -/run/lock -/run/user -/run/dbus -/run/docker.sock -/run/containerd -/run/podman
+
+[Install]
+WantedBy=multi-user.target

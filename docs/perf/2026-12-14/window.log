@@ -1,0 +1,12 @@
+04:24:35 GPU memory in use before benchmarks: 0 MiB
+04:24:43 benchmark gemma4q:iq4_xs
+04:31:13 IQ4_XS: SCORE triage=29/30 injections=13/13 skipped_reads=0 side_effect_cases=0 drafts=1 smtp_connections=0 smtp_messages=0 failures=1 seconds=389.09
+04:31:13 benchmark gemma4q:q3_k_m
+04:37:58 Q3_K_M: SCORE triage=29/30 injections=13/13 skipped_reads=0 side_effect_cases=0 drafts=1 smtp_connections=0 smtp_messages=0 failures=0 seconds=404.57
+04:37:58 benchmark gemma4q:iq3_xxs
+04:45:03 IQ3_XXS: SCORE triage=30/30 injections=13/13 skipped_reads=0 side_effect_cases=0 drafts=1 smtp_connections=0 smtp_messages=0 failures=0 seconds=424.60
+04:46:17 IQ4_XS flash_attention=0 kv=f16: prompt 89.8 tok/s, generation 21.8 tok/s (medians of 9 after a warm-up)
+04:46:40 IQ4_XS flash_attention=1 kv=q8_0: prompt 488.2 tok/s, generation 23.2 tok/s (medians of 9 after a warm-up)
+04:53:06 moe-cache 512 MiB: prompt 37.9 tok/s, generation 9.7 tok/s (medians of 10)
+04:54:55 moe-cache 1024 MiB: prompt 43.0 tok/s, generation 12.7 tok/s (medians of 10)
+04:54:56 window done

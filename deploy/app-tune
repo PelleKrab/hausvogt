@@ -1,0 +1,362 @@
+#!/usr/bin/env -S -i /bin/bash -p
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/nonexistent
+
+usage_error() {
+    printf '%s\n' "$1" >&2
+    printf '%s\n' 'Usage: @APP@-tune status | metrics MINUTES | ollama-env KEY=VALUE ... | ollama-env --reset | pull NAME:TAG | remove NAME:TAG | gateway HOURS [NAME:TAG ...]' >&2
+    exit 2
+}
+
+in_range() {
+    [[ "$1" =~ ^[0-9]{1,10}$ ]] && (( 10#$1 >= $2 && 10#$1 <= $3 ))
+}
+
+valid_ollama_setting() {
+    case "$1" in
+        OLLAMA_FLASH_ATTENTION|OLLAMA_NEW_ENGINE) [[ "$2" == 0 || "$2" == 1 ]] ;;
+        OLLAMA_KV_CACHE_TYPE) [[ "$2" == f16 || "$2" == q8_0 || "$2" == q4_0 ]] ;;
+        OLLAMA_CONTEXT_LENGTH) in_range "$2" 2048 32768 ;;
+        OLLAMA_NUM_PARALLEL|OLLAMA_MAX_LOADED_MODELS) [[ "$2" == 1 || "$2" == 2 ]] ;;
+        OLLAMA_GPU_OVERHEAD) in_range "$2" 0 2147483648 ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_tune_args() {
+    local setting key model
+    local -A seen=()
+    case "${1:-}" in
+        status) (( $# == 1 )) || usage_error 'status takes no arguments.' ;;
+        metrics)
+            (( $# == 2 )) && in_range "$2" 1 1440 ||
+                usage_error 'Metrics minutes must be an integer from 1 to 1440.'
+            ;;
+        ollama-env)
+            shift
+            (( $# )) || usage_error 'ollama-env requires settings or --reset.'
+            [[ $# == 1 && "$1" == --reset ]] && return 0
+            for setting in "$@"; do
+                key="${setting%%=*}"
+                [[ "$setting" == *=* ]] && valid_ollama_setting "$key" "${setting#*=}" ||
+                    usage_error 'Invalid Ollama setting or value.'
+                [[ ! ${seen[$key]+set} ]] || usage_error 'Duplicate Ollama setting.'
+                seen[$key]=1
+            done
+            ;;
+        pull|remove)
+            (( $# == 2 )) && ollama_model_spec "$2" || usage_error 'Expected one Ollama library NAME:TAG.'
+            ;;
+        gateway)
+            (( $# >= 2 )) && in_range "$2" 1 24 || usage_error 'Gateway hours must be an integer from 1 to 24.'
+            shift 2
+            for model in "$@"; do
+                ollama_model_spec "$model" || usage_error 'Expected an Ollama library NAME:TAG.'
+            done
+            ;;
+        *) usage_error 'Unknown or missing subcommand.' ;;
+    esac
+}
+
+render_ollama_dropin() {
+    printf '[Service]\n'
+    printf 'Environment=%s\n' "$@"
+}
+
+render_gateway_dropin() {
+    local hours="$1" model models=gemma4:26b
+    shift
+    for model in "$@"; do
+        [[ ",$models," == *",$model,"* ]] || models+=",$model"
+    done
+    printf '[Service]\nEnvironment=GATEWAY_MODELS=%s\nRuntimeMaxSec=%dh\n' "$models" "$((10#$hours))"
+}
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+trusted_path() {
+    local owner mode
+    [[ ! -L "$1" ]] && read -r owner mode < <(stat -c '%u %a' -- "$1") &&
+        [[ "$owner" == 0 ]] && (( (8#$mode & 8#022) == 0 ))
+}
+
+trusted_dirs() {
+    local dir
+    for dir in "$@"; do
+        [[ -d "$dir" ]] && trusted_path "$dir" || fail "Unsafe directory: $dir"
+    done
+}
+
+trusted_file() {
+    [[ -f "$1" ]] && trusted_path "$1" || fail "Unsafe or missing file: $1"
+}
+
+prepare_dropin_dir() {
+    local dir="$1"
+    trusted_dirs /etc /etc/systemd /etc/systemd/system
+    if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+        install -d -o root -g root -m 0755 -- "$dir"
+    fi
+    trusted_dirs "$dir"
+}
+
+write_dropin() (
+    local path="$1" tmp
+    shift
+    tmp=$(mktemp "${path%/*}/.@APP@-tune.XXXXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    "$@" > "$tmp"
+    chown root:root -- "$tmp"
+    chmod 0644 -- "$tmp"
+    mv -Tf -- "$tmp" "$path"
+)
+
+protect_configured_model() {
+    # Inspect only MODEL assignments. Fail closed on unfamiliar MODEL syntax,
+    # and protect any matching assignment or spelling of the library reference.
+    python3 -IB -c '
+import re, sys
+
+config, requested = sys.argv[1:]
+reference = re.compile(
+    r"(?:(?:(?:https?://)?(?P<host>[a-z0-9_.:-]+)/)?(?P<namespace>[a-z0-9_-]+)/)?"
+    r"(?P<name>[a-z0-9_][a-z0-9_.-]*)(?::(?P<tag>[a-z0-9_][a-z0-9_.-]*))?"
+    r"(?:@sha256:[0-9a-f]{64})?", re.ASCII | re.IGNORECASE,
+)
+try:
+    with open(config, encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            key, sep, value = line.partition("=")
+            if not sep or key.strip() != "MODEL":
+                continue
+            value = value.strip()
+            if len(value) >= 2 and value[0] in (chr(34), chr(39)) and value.endswith(value[0]):
+                value = value[1:-1]
+            if not value:
+                continue
+            if re.fullmatch(r"(?:sha256[:-])?[a-f0-9]{12,64}", value, re.IGNORECASE):
+                sys.exit("The configured MODEL is pinned by digest. Removal refused.")
+            match = reference.fullmatch(value)
+            if not match:
+                sys.exit("Cannot safely interpret the configured MODEL. Removal refused.")
+            host, namespace, name, tag = match.groups()
+            tag = tag or "latest"
+            if ((host or "registry.ollama.ai").lower() in ("registry.ollama.ai", "ollama.com")
+                    and (namespace or "library").lower() == "library"
+                    and f"{name}:{tag}".lower() == requested):
+                sys.exit("Protected model. Removal refused.")
+except OSError:
+    sys.exit("Cannot read the configured MODEL. Removal refused.")
+' "$@"
+}
+
+show_status() {
+    local ollama_conf="$1" state="$2" models
+    printf 'Ollama tuning drop-in\n'
+    trusted_dirs /etc /etc/systemd /etc/systemd/system
+    if [[ -e "${ollama_conf%/*}" || -L "${ollama_conf%/*}" ]]; then
+        trusted_dirs "${ollama_conf%/*}"
+    fi
+    if [[ -e "$ollama_conf" || -L "$ollama_conf" ]]; then
+        trusted_file "$ollama_conf"
+        cat -- "$ollama_conf"
+    else
+        printf '(defaults)\n'
+    fi
+    models=$(systemctl --no-pager show model-gateway.service --property=Environment --value |
+        awk '{for (i = 1; i <= NF; i++) if ($i ~ /^GATEWAY_MODELS=[a-z0-9.,:_-]+$/) print substr($i, 16)}')
+    printf '\nGateway models %s\n' "${models:-gemma4:26b}"
+    systemctl --no-pager show model-gateway.service --property=RuntimeMaxUSec --property=ActiveState
+    printf '\nLocally installed models\n'
+    ollama_model_store list "$state"
+    printf '\nFree disk on model filesystem\n'
+    df -h --output=avail -- "$state/models"
+}
+
+show_metrics() {
+    # This parser runs from the installed root-owned helper, with isolated imports.
+    python3 -IB - "$((10#$1))" <<'PY_METRICS'
+import json
+import re
+import subprocess
+import sys
+
+APP_SERVICE = "@APP@.service"
+
+# Shared journal parser.
+NUMBER = r"[0-9]{1,12}(?:\.[0-9]{1,12})?"
+COUNT = r"[0-9]{1,12}"
+SLOT = rf"slot +\S+: +id +{COUNT} \| task +(?P<task>{COUNT}) \| +"
+TIMING = rf" *= +{NUMBER} ms / +{COUNT} tokens \( *{NUMBER} ms per token, +"
+TASK_PATTERNS = tuple(
+    re.compile(SLOT.replace(r"\S+", label) + expression, re.ASCII)
+    for label, expression in (
+        (r"print_timing", rf"prompt eval time{TIMING}(?P<prompt_tps>{NUMBER}) tokens per second\)"),
+        (r"print_timing", rf"eval time{TIMING}(?P<generation_tps>{NUMBER}) tokens per second\)"),
+        (r"print_timing", rf"draft acceptance = (?P<draft_acceptance>{NUMBER}) \( +{COUNT} accepted / +{COUNT} generated\), mean len = +(?P<draft_mean_length>{NUMBER})"),
+        (r"operator\(\)", r"forcing full prompt re-processing due to lack of cache data(?: \(likely due to SWA[^()\r\n]*\))?"),
+        (r"operator\(\)", rf"new prompt, n_ctx_slot = {COUNT}, n_keep = {COUNT}, task\.n_tokens = (?P<prompt_tokens>{COUNT})"),
+        (r"operator\(\)", rf"cached n_tokens = (?P<cached_tokens>{COUNT}), memory_seq_rm \[{COUNT}, end\)"),
+    )
+)
+DURATION_PART = re.compile(rf"({NUMBER})(ms|µs|μs|us|ns|h|m|s)", re.ASCII)
+DURATION_SCALE = {"h": 3600, "m": 60, "s": 1, "ms": 1e-3, "µs": 1e-6,
+                  "μs": 1e-6, "us": 1e-6, "ns": 1e-9}
+GIN = re.compile(
+    r'\[GIN\] [0-9]{4}/[0-9]{2}/[0-9]{2} - [0-9]{2}:[0-9]{2}:[0-9]{2} '
+    r'\| +[0-9]{3} +\| +(?P<duration>[^ |]{1,80}) +\| +[0-9A-Fa-f:.]+ *\| POST +"/api/chat"',
+    re.ASCII,
+)
+TURN = re.compile(
+    rf"(?:[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}},[0-9]{{3}} INFO )?"
+    rf"Chat turn timing: update_age=(?:{NUMBER}s|n/a) lock_wait={NUMBER}s "
+    rf"first_ollama_post=(?:{NUMBER}s|n/a) total=(?P<total>{NUMBER})s",
+    re.ASCII,
+)
+
+
+def parse_journal_line(line):
+    try:
+        entry = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(entry, dict):
+        return None
+    message = entry.get("MESSAGE")
+    timestamp = entry.get("__REALTIME_TIMESTAMP")
+    unit = entry.get("_SYSTEMD_UNIT")
+    if (not isinstance(message, str) or not isinstance(timestamp, str)
+            or not re.fullmatch(r"[0-9]{1,18}", timestamp)):
+        return None
+    ts = int(timestamp)
+    if unit == APP_SERVICE:
+        match = TURN.fullmatch(message)
+        if match:
+            return {"ts": ts, "turn_seconds": float(match["total"])}
+    if unit != "ollama.service":
+        return None
+
+    for pattern in TASK_PATTERNS:
+        match = pattern.fullmatch(message)
+        if match:
+            pid = entry.get("_PID")
+            if not isinstance(pid, str) or not re.fullmatch(COUNT, pid):
+                pid = "0"
+            event = {"ts": ts, "pid": int(pid), "task": int(match["task"])}
+            for field, value in match.groupdict().items():
+                if field != "task":
+                    event[field] = int(value) if field.endswith("_tokens") else float(value)
+            if len(event) == 3:
+                event["full_reprocess"] = 1
+            return event
+
+    match = GIN.fullmatch(message)
+    if match:
+        duration = match["duration"]
+        parts = list(DURATION_PART.finditer(duration))
+        if "".join(part[0] for part in parts) == duration:
+            return {"ts": ts, "request_seconds": sum(
+                float(part[1]) * DURATION_SCALE[part[2]] for part in parts
+            )}
+    return None
+# End of shared journal parser.
+
+try:
+    with subprocess.Popen(
+        ("journalctl", "--namespace=@APP@", "-u", "ollama", "-u", "@APP@",
+         "--output=json", "--output-fields=MESSAGE,_SYSTEMD_UNIT,_PID", "--no-pager",
+         f"--since={sys.argv[1]} minutes ago"),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+        text=True, encoding="utf-8", errors="replace",
+    ) as journal:
+        for event in map(parse_journal_line, journal.stdout):
+            if event is not None:
+                print(json.dumps(event, allow_nan=False, separators=(",", ":")))
+        if journal.wait() != 0:
+            sys.exit("Cannot read journal metrics.")
+except OSError:
+    sys.exit("Cannot read journal metrics.")
+PY_METRICS
+}
+
+main() {
+    local invocation='' subcommand model
+    local -r library=/usr/local/lib/@APP@/ollama-models.sh
+    local -r state=/var/lib/ollama ollama_conf=/etc/systemd/system/ollama.service.d/50-tune.conf
+    local -r gateway_conf=/etc/systemd/system/model-gateway.service.d/tune.conf
+    cd -P -- /
+    exec </dev/null
+    ulimit -c 0
+    if [[ "${1:-}" == metrics ]]; then
+        validate_tune_args "$@"
+    fi
+    if (( $# )); then
+        printf -v invocation ' %q' "$@"
+    fi
+    logger -t @APP@-tune --size 65536 -- "argv: @APP@-tune$invocation" ||
+        { (( EUID != 0 )) || fail 'Cannot audit @APP@-tune invocation.'; }
+    (( EUID == 0 )) || fail '@APP@-tune requires root.'
+
+    if [[ "${1:-}" == metrics ]]; then
+        show_metrics "$2"
+        return
+    fi
+
+    if [[ "${1:-}" != status ]]; then
+        # Serialize changes with the installer as well as other helper calls.
+        trusted_dirs / /opt /opt/@APP@
+        trusted_file /opt/@APP@/.install.lock
+        exec 9</opt/@APP@/.install.lock
+        flock -x 9
+    fi
+    trusted_dirs /usr /usr/local /usr/local/lib /usr/local/lib/@APP@
+    trusted_file "$library"
+    source "$library"
+    validate_tune_args "$@"
+    subcommand="$1"
+    shift
+
+    trusted_dirs /var /var/lib
+    case "$subcommand" in
+        status) show_status "$ollama_conf" "$state" ;;
+        ollama-env)
+            prepare_dropin_dir "${ollama_conf%/*}"
+            if [[ "$1" == --reset ]]; then
+                rm -f -- "$ollama_conf"
+            else
+                write_dropin "$ollama_conf" render_ollama_dropin "$@"
+            fi
+            systemctl daemon-reload
+            timeout 120s /bin/bash -ec '
+                systemctl restart ollama.service
+                until systemctl is-active --quiet ollama.service; do sleep 1; done
+            ' || fail 'Ollama failed to restart or become active within 120 seconds.'
+            ;;
+        pull) ollama_stage_models pull "$state" https://registry.ollama.ai/v2/library '' "$1" ;;
+        remove)
+            case "$1" in gemma4:26b|qwen3:8b) fail 'Protected model. Removal refused.' ;; esac
+            trusted_dirs /etc /etc/@APP@
+            trusted_file /etc/@APP@/@APP@.env
+            protect_configured_model /etc/@APP@/@APP@.env "$1"
+            ollama_model_store remove "$state" "$1"
+            printf 'Removed %s manifest. Ollama prunes unreferenced blobs on restart.\n' "$1"
+            ;;
+        gateway)
+            for model in "${@:2}"; do
+                ollama_model_store present "$state" "$model" || fail "Model is unavailable locally: $model"
+            done
+            prepare_dropin_dir "${gateway_conf%/*}"
+            write_dropin "$gateway_conf" render_gateway_dropin "$@"
+            systemctl daemon-reload
+            systemctl restart model-gateway.service
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
