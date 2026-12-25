@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from email.utils import parseaddr
 from typing import TYPE_CHECKING
 
+from ..connectors.email import parsed_address
+from ..learning import sender_identity
 from ..llm import clip
 from ..memory import mail_body_digest
 from ..transport import Send, Transport, quote_matches, strip_markdown
@@ -81,7 +82,7 @@ def fyi_line(row) -> str:
     """Format a compact one-line FYI summary."""
     sender = row["sender"].partition(",")[0]
     from_header, separator, _ = row["summary"].partition(": ")
-    repeated = separator and parseaddr(from_header)[1].casefold() == sender.casefold()
+    repeated = separator and parsed_address(from_header).casefold() == sender.casefold()
     return f"🔵 {short_summary(row['summary'])}" + (f" ({sender})" if sender and not repeated else "")
 
 
@@ -120,7 +121,7 @@ def inbox_lines(scheduler: "Scheduler", rows, limit: int | None = None, numbered
     if low:
         domains = {}
         for row in low:
-            domain = row["sender"].rpartition("@")[2] or "unknown sender"
+            domain = sender_identity(row["sender"])[1] or "unknown sender"
             domains[domain] = domains.get(domain, 0) + 1
         top = ", ".join(f"{domain} {count}" for domain, count in
                         sorted(domains.items(), key=lambda pair: (-pair[1], pair[0]))[:3])

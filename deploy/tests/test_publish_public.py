@@ -2,6 +2,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "publish-public.sh"
 
 
@@ -79,3 +81,36 @@ def test_publish_public_fails_on_invalid_private_term(tmp_path: Path):
 
     assert result.returncode == 1
     assert "Private term scan failed (grep exit 2)" in result.stderr
+
+
+@pytest.mark.parametrize("match", ["file", "directory", "symlink", "none"])
+def test_publish_public_scans_relative_paths_and_symlink_targets(tmp_path, match):
+    src = tmp_path / "src"
+    bare = tmp_path / "public.git"
+    export_tmp = tmp_path / "Fixture-Marker"
+    src.mkdir()
+    export_tmp.mkdir()
+    _init_repo(src)
+    _git(tmp_path, "init", "-q", "--bare", str(bare))
+    (src / ".public-exclude").write_text(".public-exclude\n")
+    (src / "public.txt").write_text("Example\n")
+    if match == "file":
+        (src / "Fixture-Marker").write_text("Example\n")
+    elif match == "directory":
+        (src / "Fixture-Marker").mkdir()
+        (src / "Fixture-Marker" / "note").write_text("Example\n")
+    elif match == "symlink":
+        (src / "link").symlink_to("missing/Fixture-Marker")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-qm", "Export fixture")
+    (src / ".public-terms").write_text("fixture-marker\n")
+
+    env = {**os.environ, "PUBLIC_REMOTE": str(bare), "TMPDIR": str(export_tmp)}
+    result = subprocess.run(["bash", str(SCRIPT)], cwd=src, env=env, capture_output=True, text=True)
+    if match == "none":
+        assert result.returncode == 0, result.stderr
+        assert "Dry run" in result.stdout
+    else:
+        assert result.returncode == 1, result.stderr
+        assert "Private terms found" in result.stderr
+    assert _git(src, "ls-remote", str(bare)) == ""

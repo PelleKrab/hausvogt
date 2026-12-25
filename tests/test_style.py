@@ -39,8 +39,10 @@ class SentIMAP:
             assert args == (b"ALL",)
             return "OK", [b" ".join(str(uid).encode() for uid in sorted(self.messages))]
         assert operation == "FETCH"
-        assert "BODY.PEEK[]" in args[1]
         uid = int(args[0])
+        if "RFC822.SIZE" in args[1]:
+            return "OK", [f"1 (UID {uid} RFC822.SIZE {len(self.messages[uid])})".encode()]
+        assert "BODY.PEEK[]" in args[1]
         self.fetched.append(uid)
         return "OK", [(f"1 (UID {uid})".encode(), self.messages[uid])]
 

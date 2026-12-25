@@ -159,6 +159,7 @@ def test_low_rule_counts_distinct_downgrades_for_exact_sender(memory, caplog):
     assert [r.getMessage() for r in caplog.records] == ["Automatically learned low sender rules: 1"]
     asyncio.run(memory.set_sender_rule("shop.example", "keep"))
     assert memory.sender_rule("sales@shop.example") == "keep"
+    assert memory.sender_rule("first@example.test, sales@shop.example") == ""
     asyncio.run(memory.set_sender_rule("sales@shop.example", "keep"))
     asyncio.run(memory.set_sender_rule("shop.example", "none"))
     correct(refs[3])

@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from ..learning import sender_identity
+
 if TYPE_CHECKING:
     from ..scheduler import Scheduler
 
@@ -82,7 +84,7 @@ def unsubscribe_text(scheduler: "Scheduler", now: datetime | None = None) -> tup
     draft_by_email = False
     snapshot = []
     for row in rows:
-        link, domain = unsubscribe_link(f"<{row['unsubscribe']}>"), row["sender"].rpartition("@")[2].lower()
+        link, domain = unsubscribe_link(f"<{row['unsubscribe']}>"), sender_identity(row["sender"])[1]
         snapshot.append({"sender": row["sender"], "unsubscribe": link})
         if link.lower().startswith("https://"):
             how = "link below"

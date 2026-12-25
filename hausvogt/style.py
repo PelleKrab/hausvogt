@@ -6,8 +6,6 @@ import json
 import re
 import unicodedata
 from contextlib import contextmanager
-from email import policy
-from email.parser import BytesParser
 from email.utils import getaddresses
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -57,15 +55,15 @@ def redact(text: str, names=()) -> str:
 
 
 def _sample(raw: bytes, uid: int, folder: str, validity: int) -> tuple[str, set[str]]:
-    from .connectors.email import parse_email
+    from .connectors.email import _MAIL_ERRORS, _safe_headers, parse_email
 
     body = parse_email(raw, uid, folder, validity).body
-    headers = BytesParser(policy=policy.default).parsebytes(raw, headersonly=True)
+    headers = _safe_headers(raw)
     addresses = []
     for field in ("From", "To", "Cc", "Bcc", "Reply-To"):
         try:
             addresses.extend(getaddresses([str(value) for value in headers.get_all(field, [])]))
-        except (ValueError, IndexError):
+        except _MAIL_ERRORS:
             continue
     names = set()
     for display, address in addresses:
@@ -250,7 +248,7 @@ _LEARN_PROMPT = (
 
 async def learn_style(style: WritingStyle, email, llm, limit: int | None = None) -> int:
     """Process up to limit unseen Sent UIDs, checkpointing each completed batch."""
-    from .connectors.email import _fetch, _folder_arg, _listed_folders, _require_ok, _response_number
+    from .connectors.email import _EMAIL_OMITTED, _fetch_mail, _folder_arg, _listed_folders, _require_ok, _response_number
 
     if limit is not None and limit < 1:
         raise ValueError("--limit must be positive")
@@ -308,10 +306,12 @@ async def learn_style(style: WritingStyle, email, llm, limit: int | None = None)
             batch_bytes = 0
 
         for uid in uids:
-            fetched = _fetch(imap, uid)
-            if fetched is None:
+            fetched, oversized = _fetch_mail(imap, uid)
+            if fetched is None or oversized:
                 continue
             body, sample_names = _sample(fetched[1], uid, folder, validity)
+            if body == _EMAIL_OMITTED:
+                continue
             body = _excerpt(redact(body, sample_names), sample_room // 2)
             # JSON escape sequences and additional name redactions can grow the payload.
             cost = max(size(body), sample_room) + 32

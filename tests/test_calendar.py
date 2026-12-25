@@ -583,3 +583,62 @@ def test_poll_batch_defers_fired_write_and_tolerates_corrupt_file(feed, tmp_path
     assert asyncio.run(cal.poll()) == []
 
 
+def _ics_events(*events):
+    return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" +
+            "".join(f"BEGIN:VEVENT\r\n{event}\r\nEND:VEVENT\r\n" for event in events) +
+            "END:VCALENDAR\r\n").encode()
+
+
+def test_calendar_skips_bad_events_in_cached_and_live_feeds(feed, monkeypatch, caplog):
+    connector, _, responses = feed
+    now = datetime(2026, 3, 15, 16, tzinfo=timezone.utc)
+    monkeypatch.setattr(CalendarConnector, '_now', lambda self: now)
+    start = 'DTSTART:20260315T161500Z'
+    responses['/calendar.ics'] = 200, _ics_events(
+        start,
+        'UID:no-start',
+        f'UID:duplicate-start\r\n{start}\r\n{start}',
+        f'UID:duplicate-end\r\n{start}\r\nDTEND:20260315T163000Z\r\nDTEND:20260315T164500Z',
+        f'UID:overflow\r\n{start}\r\nDTEND:99991231T235959Z\r\nRRULE:FREQ=DAILY',
+        f'UID:valid\r\n{start}\r\nSUMMARY:First event\r\nGEO:unknown\r\nCREATED:unknown',
+    )
+    responses['/other.ics'] = 200, _ics_events(f'UID:other\r\n{start}\r\nSUMMARY:Second event')
+
+    async def run():
+        paths = ('/calendar.ics', '/other.ics')
+        items, _ = await connector(paths).poll_batch()
+        assert [item.title for item in items] == ['First event', 'Second event']
+        cached = connector(paths)
+        outputs = await asyncio.gather(cached.today(), cached.upcoming())
+        for output in outputs:
+            assert [event['title'] for event in json.loads(output)] == ['First event', 'Second event']
+
+    asyncio.run(run())
+    assert 'duplicate-start' not in caplog.text
+
+
+def test_calendar_bounds_recurrence_without_losing_single_events(feed, monkeypatch):
+    connector, _, responses = feed
+    now = datetime(2026, 3, 15, 16, tzinfo=timezone.utc)
+    monkeypatch.setattr(CalendarConnector, '_now', lambda self: now)
+    start = 'DTSTART:20200315T161500Z'
+    rules = [
+        'FREQ=SECONDLY',
+        'FREQ=mInUtElY',
+        'FREQ=DAILY\r\nRRULE:FREQ=HOURLY',
+        'FREQ=DAILY;BYMINUTE=15,30',
+        'FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30',
+    ]
+    responses['/calendar.ics'] = 200, _ics_events(
+        *(f'UID:rejected-{i}\r\n{start}\r\nRRULE:{rule}' for i, rule in enumerate(rules)),
+        f'UID:rdates\r\n{start}\r\nRDATE:' + ','.join(['20260315T161500Z'] * 400),
+        *(f'UID:normal-{freq}\r\n{start}\r\nRRULE:FREQ={freq}' for freq in ('MONTHLY', 'YEARLY')),
+        *(f'UID:daily-{i}\r\n{start}\r\nRRULE:FREQ=DAILY' for i in range(3000)),
+        *(f'UID:single-{i}\r\nDTSTART:20260315T161500Z' for i in range(2000)),
+    )
+    events = json.loads(asyncio.run(connector().upcoming()))
+    uids = {event['id'].split('+', 1)[0] for event in events}
+    assert 'daily-0' in uids and 'daily-2999' not in uids
+    assert {'normal-MONTHLY', 'normal-YEARLY'} <= uids
+    assert all(f'single-{i}' in uids for i in range(2000))
+    assert not any(uid.startswith('rejected-') or uid == 'rdates' for uid in uids)

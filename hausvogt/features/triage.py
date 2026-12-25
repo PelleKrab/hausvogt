@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from ..agent import Triage
 from ..connectors.base import Connector, Item
 from ..connectors.email import EMAIL_CHANGED, _EmailChanged
-from ..learning import sender_address
+from ..learning import sender_address, sender_identity
 from ..llm import clip
 from ..memory import local_datetime
 from .unsubscribe import unsubscribe_link
@@ -40,7 +40,7 @@ def rule_category(item: Item, sender: str, unsubscribe: str, category: str, summ
     """Fixed corrections for mail the model reliably mislabels. Only demotes Proton's own reminders
     and Hausvogt's own invites, and promotes personal invitations; a possible injection is never promoted."""
     subject = str(item.meta.get("subject") or item.title or "").strip().lower()
-    domain = sender.rpartition("@")[2].lower()
+    _, domain = sender_identity(sender)
     if invite_sender and sender.lower() == invite_sender.lower():
         # Hausvogt's own calendar invite, echoed back into the inbox. The owner asked for the event already.
         return "low"

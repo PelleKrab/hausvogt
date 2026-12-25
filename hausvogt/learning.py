@@ -33,7 +33,7 @@ def sender_address(item: Item) -> str:
         return ""
     try:
         addresses = HeaderRegistry()("From", from_header).addresses
-    except (ValueError, IndexError):
+    except (ValueError, IndexError, RecursionError):
         return ""
     return ", ".join(address.addr_spec for address in addresses if address.domain)
 

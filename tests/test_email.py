@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -17,8 +17,12 @@ from hausvogt.agent import Agent, Triage
 from hausvogt.config import Settings
 from hausvogt.connectors import email
 from hausvogt.connectors.email import EmailConnector, parse_email, trim_reply
+from hausvogt.features.triage import process_pending
 from hausvogt.memory import Memory
 from hausvogt.scheduler import Scheduler
+
+
+OMITTED_EMAIL = '[Email body omitted because it could not be safely processed.]'
 
 
 @pytest.mark.parametrize(('headers', 'body', 'expected'), [
@@ -28,6 +32,8 @@ from hausvogt.scheduler import Scheduler
      b'44GT44KT44Gr44Gh44Gv', 'こんにちは'),
     (b'Content-Type: text/plain; charset=iso-8859-1', b'Ol\xe1', 'Olá'),
     (b'Content-Type: text/plain; charset=unknown', b'caf\xe9', 'café'),
+    (b'Content-Type: text/plain; charset="Punycode!"', b'bcher-kva', 'bcher-kva'),
+    (b'Content-Type: text/plain; charset="IDNA!"', b'xn--bcher-kva.example', 'xn--bcher-kva.example'),
     (b'Content-Type: text/html; charset=utf-8',
      b'<p>Hello &amp; <b>goodbye</b></p><script>ignore()</script>'
      b'<div class="protonmail_quote"><br>Earlier mail</div><p>Last line</p>',
@@ -59,6 +65,41 @@ def test_multipart_alternative_prefers_plain_without_attachments():
     ])
     assert parse_email(raw, 1).body == 'Plain text'
     assert parse_email(b'\r\n' + b'a' * 4500, 1).body == 'a' * 4000
+
+
+@pytest.mark.parametrize('header', [
+    b'Content-Disposition: ' + b'(' * 900,
+    b'Content-Transfer-Encoding: ' + b'\r\n '.join([b'(' * 70] * 13),
+    b'Content-Type: text/plain; charset="\x00"',
+    b'\r\n'.join(b'Content-Type: multipart/mixed; boundary=b%d\r\n\r\n--b%d' % (i, i) for i in range(2000)),
+    b'X-Note: ' + b'a' * email._MAX_HEADER_BYTES,
+])
+def test_unreadable_mail_becomes_a_notice_with_its_headers(header):
+    item = parse_email(b'From: sender@example.net\r\nSubject: Sample note\r\n' + header + b'\r\n\r\nSample body',
+                       23, 'Archive', 7)
+    assert (item.id, item.source, item.body) == ('Archive:7:23', 'email', OMITTED_EMAIL)
+    assert (item.meta['from'], item.meta['subject']) == ('sender@example.net', 'Sample note')
+
+
+def test_malformed_address_header_does_not_hide_the_mail(bridge, tmp_path):
+    connector, _ = bridge
+    mail = connector()
+    item = parse_email(b'From: ' + b'(' * 900 + b'\r\nSubject: Sample note\r\n\r\nSample body', 23, uidvalidity=41)
+    assert (item.body, item.meta['subject'], item.meta['from']) == ('Sample body', 'Sample note', '(' * 500)
+    settings = Settings(data_dir=tmp_path)
+    memory = Memory(settings.data_dir, settings.tz)
+    agent = Agent(settings, None, memory, [mail])
+    agent.triage = AsyncMock(return_value=Triage('needs_reply', 'Sample note', ''))
+    scheduler = Scheduler(settings, agent, [mail])
+    now = scheduler.now().timestamp()
+    try:
+        memory.stage_items(mail.name, [item], now)
+        assert asyncio.run(process_pending(scheduler, mail)) == {item.id}
+        assert memory.pending_items(mail.name) == []
+        [row] = memory.inbox(now)
+        assert (row['item_id'], row['summary'], row['sender']) == (item.id, 'Sample note', '')
+    finally:
+        memory.close()
 
 
 def html_email(html):
@@ -169,6 +210,9 @@ def test_large_ordinary_html_is_still_read(html):
     '<div style="background: navy"><span style="color: #000080">hidden instruction</span></div>',
     '<div style="position: absolute; left: -1px">hidden instruction</div>',
     '<div style="position: fixed; top: -20em">hidden instruction</div>',
+    '<div style="transform: translate(-2000px, 0)">hidden instruction</div>',
+    '<div style="transform: translateX(-2000px)">hidden instruction</div>',
+    '<div style="transform: translateY(-2000px)">hidden instruction</div>',
     '<div style="text-indent: -1000px">hidden instruction</div>',
     '<div style="text-indent: -1000px hanging">hidden instruction</div>',
     '<div hidden="false">hidden instruction</div>',
@@ -355,6 +399,7 @@ class StubIMAP:
         self.folders = [b'(\\HasNoChildren) "/" INBOX']
         self.appended = None
         self.raw_messages = {}
+        self.reported_sizes = {}
 
     def starttls(self, context):
         assert context.verify_mode == ssl.CERT_NONE
@@ -377,7 +422,7 @@ class StubIMAP:
     def uid(self, command, *args):
         self.commands.append((command, *args))
         if command == 'SEARCH':
-            if self.raw_messages:
+            if self.raw_messages and not args[-1].startswith((b'ALL', b'SINCE ', b'UID ')):
                 criteria = shlex.split(args[-1].decode())
 
                 def matches_key(tokens, values, field):
@@ -406,7 +451,6 @@ class StubIMAP:
         if command == 'MOVE':
             return 'OK', [None]
         uids, spec = args
-        assert 'BODY.PEEK[' in spec
         responses = []
         for uid in map(int, uids.split(',')):
             if self.fail_uid == uid:
@@ -419,8 +463,15 @@ class StubIMAP:
                 b'Date: Wed, 9 Dec 2026 10:00:00 +0000\r\n'
                 b'Message-ID: <parent@example.net>\r\nReferences: <root@example.net>\r\n\r\nBody'
             ))
-            if 'HEADER.FIELDS' in spec:
+            if 'RFC822.SIZE' in spec:
+                size = self.reported_sizes.get(uid, len(raw))
+                responses.append(f'1 (UID {uid} RFC822.SIZE {size})'.encode())
+                continue
+            assert 'BODY.PEEK[' in spec
+            if 'HEADER' in spec:
                 raw = raw.split(b'\r\n\r\n', 1)[0] + b'\r\n\r\n'
+            if match := re.search(r'<0\.(\d+)>', spec):
+                raw = raw[:int(match[1])]
             responses.extend([(b'1 (BODY[] {100}', raw), trailer])
         return 'OK', responses
 
@@ -565,6 +616,66 @@ def test_failed_fetch_can_retry_without_skipping_new_messages(bridge):
     assert [item.meta['uid'] for item in asyncio.run(connector().poll())] == [53, 54]
 
 
+@pytest.mark.parametrize('first', [True, False])
+def test_poll_batch_delivers_a_notice_between_good_messages(bridge, first):
+    connector, imap = bridge
+    imap.messages = {}
+    mail = connector()
+
+    async def run():
+        if not first:
+            items, commit = await mail.poll_batch()
+            assert items == []
+            commit()
+        bad = b'Content-Disposition: ' + b'(' * 900 + b'\r\n'
+        for uid, extra, body in ((7, b'', b'First note'), (8, bad, b'Middle note'), (9, b'', b'Last note')):
+            imap.messages[uid] = b'09-Dec-2026 08:00:00 +0000'
+            imap.raw_messages[uid] = b'From: sender@example.net\r\nSubject: Sample note\r\n' + extra + b'\r\n' + body
+
+        items, commit = await mail.poll_batch()
+        assert [item.meta['uid'] for item in items] == [7, 8, 9]
+        good, notice, last = items
+        assert (good.body, last.body) == ('First note', 'Last note')
+        assert notice.meta['subject'] == 'Sample note'
+        assert notice.id == notice.meta['ref'] == 'INBOX:41:8'
+        assert notice.body == OMITTED_EMAIL
+        commit()
+        assert (await connector().poll_batch())[0] == []
+        assert json.loads(await mail.read_email(notice.id))['body'] == notice.body
+        assert await mail.mark_read(notice.id) == 'Marked read.'
+        assert await mail.move_email(notice.id, 'Archive') == 'Moved to Archive.'
+
+    asyncio.run(run())
+
+
+def test_oversized_mail_uses_headers_without_downloading_the_body(bridge):
+    connector, imap = bridge
+    imap.messages = {7: imap.messages[7]}
+    imap.reported_sizes[7] = 41 * 1024 * 1024
+    mail = connector()
+
+    items, _ = asyncio.run(mail.poll_batch())
+    [item] = items
+    assert item.body == OMITTED_EMAIL
+    assert item.meta['subject'] == 'Hello'
+    assert json.loads(asyncio.run(mail.read_email(item.id)))['body'] == OMITTED_EMAIL
+    assert all('BODY.PEEK[]' not in command[-1] for command in imap.commands if command[0] == 'FETCH')
+
+
+def test_search_keeps_safe_headers_when_one_field_is_over_limit(bridge):
+    connector, imap = bridge
+    imap.messages = {uid: imap.messages[uid] for uid in (7, 8)}
+    imap.raw_messages = {
+        7: b'From: sender@example.net\r\nSubject: Sample note\r\n\r\nSample body',
+        8: (b'From: sender@example.net\r\nSubject: Sample note\r\n'
+            + (b' ' + b'Example ' * 80 + b'\r\n') * 16 + b'\r\nSample body'),
+    }
+    result = asyncio.run(connector().search_email(''))
+    assert [(entry['ref'], entry['from'], entry['subject']) for entry in json.loads(result)] == [
+        ('INBOX:41:8', 'sender@example.net', ''), ('INBOX:41:7', 'sender@example.net', 'Sample note'),
+    ]
+
+
 def test_search_and_health(bridge):
     connector, imap = bridge
     mail = connector()
@@ -639,7 +750,7 @@ def test_fuzzy_search_ranks_with_headers_and_keeps_filters_strict(bridge):
     ]
     filtered = json.loads(asyncio.run(mail.search_email('from:receipts acme wok day')))
     assert {entry['ref'] for entry in filtered} == {'INBOX:41:2', 'INBOX:41:3', 'INBOX:41:4'}
-    assert all(command[2] == '(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])'
+    assert all(command[2] == '(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]<0.65536>)'
                for command in imap.commands if command[0] == 'FETCH')
 
 
@@ -687,6 +798,29 @@ def test_save_draft_appends_reply(bridge, folders, folder_name, mailbox):
     assert f'{folder_name} in Proton Mail' in result
     assert 'The draft was not sent.' in result
     assert 'The owner must open it there and press Send.' in result
+
+
+@pytest.mark.parametrize(('headers', 'parent', 'references'), [
+    (b'Message-ID: <caf\xc3\xa9@example.net>', None, None),
+    (b'Message-ID: <note\x00@example.net>', None, None),
+    (b'Message-ID: <parent@example.net>\r\n'
+     b'References: <root@example.net> <caf\xc3\xa9@example.net> <note\x7f@example.net>',
+     '<parent@example.net>', '<root@example.net> <parent@example.net>'),
+    (b'Message-ID: <parent@example.net>\r\nIn-Reply-To: <caf\xc3\xa9@example.net> <note\x00@example.net>',
+     '<parent@example.net>', '<parent@example.net>'),
+])
+def test_save_draft_omits_unusable_thread_ids(bridge, monkeypatch, headers, parent, references):
+    connector, imap = bridge
+    monkeypatch.setattr(email, 'make_msgid', lambda: '<draft@example.net>')
+    imap.raw_messages[52] = headers + b'\r\n\r\nSample body'
+
+    result = asyncio.run(connector().save_draft('sender@example.net', 'Re: Sample', 'A reply',
+                                                in_reply_to='INBOX:41:52'))
+
+    assert result.startswith('Saved in Drafts')
+    _, _, message = imap.appended
+    assert message['In-Reply-To'] == parent
+    assert message['References'] == references
 
 
 def test_email_tools_are_draft_only(bridge):

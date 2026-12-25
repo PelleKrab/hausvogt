@@ -237,6 +237,10 @@ Even if `hausvogt`, `ollama`, or `protonbridge` is fully compromised, systemd sa
   owner to approve a harmful action. Review action previews.
 - **Hidden text in HTML mail.** Stripping uses a best-effort denylist. The
   extracted text remains untrusted.
+- **Malformed or oversized mail.** Hausvogt bounds MIME parsing and shows an
+  untrusted notice with available headers when it cannot safely read a body.
+- **Malformed or oversized calendar recurrences.** Hausvogt skips malformed events and limits recurrence expansion per feed.
+- **Public export.** The publish script checks file contents, relative paths, and symlink targets for private terms.
 - **Forged owner address.** With `IGNORE_OWN_EMAIL` enabled, a sender who forges
   one of the owner's addresses can hide their own message from Hausvogt. The
   message stays unread in the mailbox and gains no trust.

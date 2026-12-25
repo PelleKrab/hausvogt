@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import time
+from threading import Lock
 from uuid import uuid4
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -19,6 +20,9 @@ from zoneinfo import ZoneInfo
 import httpx
 import recurring_ical_events
 from icalendar import Calendar, Event, vCalAddress
+from recurring_ical_events.adapters.event import EventAdapter
+from recurring_ical_events.selection.name import ComponentsWithName
+from recurring_ical_events.series import Series
 
 from .base import Connector, Item, Tool, load_fired_ids, save_fired_ids, tool_schema, write_private_atomic
 
@@ -28,6 +32,13 @@ log = logging.getLogger(__name__)
 _UTC = timezone.utc
 _CACHE_SECONDS = 600
 _MAX_FEED_BYTES = 5_000_000
+_MAX_RULE_WORK = 20_000
+_MAX_FEED_WORK = 250_000
+_MAX_FEED_OCCURRENCES = 10_000
+_MAX_FEED_TEXT = 5_000_000
+_MAX_RECURRENCE_DATES = 366
+_PERIOD_COST = {'DAILY': 1, 'WEEKLY': 1, 'MONTHLY': 2, 'YEARLY': 12}
+_BAD_EVENT = (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError)
 _ASSIGNMENT_UID_PREFIX = 'event-assignment-'
 
 
@@ -71,6 +82,100 @@ def _parse_calendar(content: bytes) -> Calendar:
     return calendar
 
 
+class _ExpansionLimit(ValueError):
+    pass
+
+
+class _BudgetedInterval(int):
+    def __new__(cls, interval: int, advance: Callable[[], None]):
+        value = super().__new__(cls, interval)
+        value.advance = advance
+        return value
+
+    def __radd__(self, period: int) -> int:
+        self.advance()
+        return period + int(self)
+
+    def __mul__(self, multiplier: int) -> '_BudgetedInterval':
+        return _BudgetedInterval(int(self) * multiplier, self.advance)
+
+
+def _properties(event, name):
+    value = event.get(name, [])
+    return value if isinstance(value, list) else [value]
+
+
+def _valid_event(event) -> bool:
+    try:
+        if not event['UID'] or isinstance(event['UID'], list):
+            return False
+        adapter = EventAdapter(event)
+        if not isinstance(adapter.raw_start, date) or not isinstance(adapter.raw_end, date):
+            return False
+        if not isinstance(adapter.sequence, int):
+            return False
+        if 'RECURRENCE-ID' in event and not adapter.recurrence_ids:
+            return False
+        rules = _properties(event, 'RRULE')
+        if len(rules) > 8:
+            return False
+        for rule in rules:
+            if (str(rule['FREQ'][0]).upper() not in _PERIOD_COST
+                    or len(rule['FREQ']) != 1
+                    or any(int(i) <= 0 for i in rule.get('INTERVAL', (1,)))
+                    or any(len(rule.get(key, ())) > 1 for key in ('BYHOUR', 'BYMINUTE', 'BYSECOND'))
+                    or any(len(values) > _MAX_RECURRENCE_DATES for values in rule.values())):
+                return False
+        return sum(len(value.dts) for key in ('EXDATE', 'RDATE')
+                   for value in _properties(event, key)) <= _MAX_RECURRENCE_DATES
+    except _BAD_EVENT:
+        return False
+
+
+def _event_query(calendar: Calendar):
+    remaining = _MAX_FEED_WORK
+
+    def spend(cost):
+        nonlocal remaining
+        if remaining < cost:
+            raise _ExpansionLimit
+        remaining -= cost
+
+    class BoundedSeries(Series):
+        def get_component_for_recurrence_id(self, recurrence_id):
+            if self.this_and_future:
+                spend(len(self.this_and_future))
+            return super().get_component_for_recurrence_id(recurrence_id)
+
+        class RecurrenceRules(Series.RecurrenceRules):
+            def create_rule_with_start(self, rule_string):
+                rule = super().create_rule_with_start(rule_string)
+                cost = _PERIOD_COST[rule_string.upper().split('FREQ=', 1)[1].split(';', 1)[0]]
+                cost *= 1 + len(rule._bysetpos or ()) + rule_string.count(',') // 8
+                rule_remaining = _MAX_RULE_WORK
+
+                def advance():
+                    nonlocal rule_remaining
+                    if rule_remaining < cost:
+                        raise _ExpansionLimit
+                    spend(cost)
+                    rule_remaining -= cost
+
+                rule._interval = _BudgetedInterval(rule._interval, advance)
+                return rule
+
+    filtered = calendar.copy()
+    filtered.subcomponents = [event for event in calendar.walk('VEVENT') if _valid_event(event)]
+    return recurring_ical_events.of(
+        filtered, components=(ComponentsWithName('VEVENT', series=BoundedSeries),),
+        calendar_query=_CalendarQuery, skip_bad_series=True,
+    )
+
+
+class _CalendarQuery(recurring_ical_events.CalendarQuery):
+    suppressed_errors = (*recurring_ical_events.CalendarQuery.suppressed_errors, *_BAD_EVENT)
+
+
 class CalendarConnector(Connector):
     name = 'calendar'
 
@@ -109,15 +214,19 @@ class CalendarConnector(Connector):
             self._mailer = InviteMailer(settings.invite_smtp_user, settings.invite_smtp_password, settings.invite_to)
         self._refresh_lock = asyncio.Lock()
         self._poll_lock = asyncio.Lock()
+        self._expansion_lock = Lock()
 
-    def _load_cached(self, feed: _Feed) -> None:
+    def _load_cached(self, path: Path) -> tuple[Calendar | None, float]:
         try:
-            feed.calendar = _parse_calendar(feed.path.read_bytes())
-            age = max(0, time.time() - feed.path.stat().st_mtime)
-            feed.refresh_after = time.monotonic() + max(0, _CACHE_SECONDS - age)
+            with path.open('rb') as stream:
+                content = stream.read(_MAX_FEED_BYTES + 1)
+            if len(content) > _MAX_FEED_BYTES:
+                return None, float('-inf')
+            calendar = _parse_calendar(content)
+            age = max(0, time.time() - path.stat().st_mtime)
         except (OSError, ValueError):
-            pass
-        feed.loaded = True
+            return None, float('-inf')
+        return calendar, time.monotonic() + max(0, _CACHE_SECONDS - age)
 
     async def _refresh(self, client: httpx.AsyncClient, feed: _Feed) -> None:
         try:
@@ -129,7 +238,7 @@ class CalendarConnector(Connector):
                         raise ValueError('Calendar feed exceeds 5 MB')
                     body.extend(chunk)
             content = bytes(body)
-            calendar = _parse_calendar(content)
+            calendar = await asyncio.to_thread(_parse_calendar, content)
         except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
             if not feed.stale:
                 parts = urlsplit(feed.url)
@@ -148,13 +257,14 @@ class CalendarConnector(Connector):
         async with self._refresh_lock:
             for feed in self._feeds:
                 if not feed.loaded:
-                    self._load_cached(feed)
+                    feed.calendar, feed.refresh_after = await asyncio.to_thread(self._load_cached, feed.path)
+                    feed.loaded = True
             now = time.monotonic()
             due = [feed for feed in self._feeds if feed.refresh_after <= now]
             if due:
                 async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=True) as client:
                     await asyncio.gather(*(self._refresh(client, feed) for feed in due))
-            own = self._own_calendar()
+            own = await asyncio.to_thread(self._own_calendar)
             return [feed.calendar for feed in self._feeds if feed.calendar is not None] + ([own] if own else [])
 
     def _own_calendar(self) -> Calendar | None:
@@ -197,7 +307,7 @@ class CalendarConnector(Connector):
         if description.strip():
             event.add('description', description.strip()[:2000])
         async with self._own_lock:
-            own = self._own_calendar()
+            own = await asyncio.to_thread(self._own_calendar)
             if own is None:
                 own = Calendar()
                 own.add('prodid', '-//Hausvogt//EN')
@@ -231,7 +341,14 @@ class CalendarConnector(Connector):
             return value.replace(tzinfo=self.tz)
         return value.astimezone(self.tz)
 
-    def _expand(self, calendars: list[Calendar], start: datetime, end: datetime, *, starts_only=False) -> list[_Event]:
+    async def _expand(self, calendars: list[Calendar], start: datetime, end: datetime, *, starts_only=False) -> list[_Event]:
+        return await asyncio.to_thread(self._expand_in_worker, calendars, start, end, starts_only=starts_only)
+
+    def _expand_in_worker(self, calendars, start, end, *, starts_only):
+        with self._expansion_lock:
+            return self._expand_events(calendars, start, end, starts_only=starts_only)
+
+    def _expand_events(self, calendars, start, end, *, starts_only):
         low, high = start.astimezone(_UTC), end.astimezone(_UTC)
         if high <= low:
             return []
@@ -241,25 +358,47 @@ class CalendarConnector(Connector):
         query_end = self._local(high) + timedelta(days=1)
         events = {}
         for calendar in calendars:
-            query = recurring_ical_events.of(calendar, skip_bad_series=True)
-            for component in query.between(query_start, query_end):
-                if str(component.get('STATUS', '')).upper() == 'CANCELLED':
+            remaining = _MAX_FEED_OCCURRENCES
+            text_remaining = _MAX_FEED_TEXT
+            try:
+                query = _event_query(calendar)
+            except _CalendarQuery.suppressed_errors:
+                continue
+            for series in query.series:
+                if not remaining:
+                    break
+                found = []
+                try:
+                    for occurrence in series.between(query_start, query_end):
+                        remaining -= 1
+                        event = self._event_in_range(occurrence, low, high, starts_only)
+                        if event is not None:
+                            size = len(event.uid) + len(event.title) + len(event.description) + len(event.location)
+                            if size <= text_remaining:
+                                text_remaining -= size
+                                found.append(event)
+                        if not remaining:
+                            break
+                except _CalendarQuery.suppressed_errors:
                     continue
-                raw_start = component.decoded('DTSTART')
-                raw_end = component.decoded('DTEND', raw_start)
-                local_start, local_end = self._local(raw_start), self._local(raw_end)
-                actual_start, actual_end = local_start.astimezone(_UTC), local_end.astimezone(_UTC)
-                if actual_start >= high:
-                    continue
-                if actual_start < low and (starts_only or actual_end <= low):
-                    continue
-                event = _Event(
-                    str(component['UID']), str(component.get('SUMMARY', '(untitled event)')),
-                    str(component.get('DESCRIPTION', '')), str(component.get('LOCATION', '')),
-                    local_start, local_end, not isinstance(raw_start, datetime),
-                )
-                events.setdefault(event.id, event)
+                for event in found:
+                    events.setdefault(event.id, event)
         return sorted(events.values(), key=lambda event: event.start.astimezone(_UTC))
+
+    def _event_in_range(self, occurrence, low, high, starts_only):
+        raw_start, raw_end = occurrence.start, occurrence.end
+        local_start, local_end = self._local(raw_start), self._local(raw_end)
+        actual_start, actual_end = local_start.astimezone(_UTC), local_end.astimezone(_UTC)
+        if actual_start >= high or (actual_start < low and (starts_only or actual_end <= low)):
+            return None
+        component = occurrence.as_component(False)
+        if str(component.get('STATUS', '')).upper() == 'CANCELLED':
+            return None
+        return _Event(
+            str(occurrence.uid), str(component.get('SUMMARY', '(untitled event)')),
+            str(component.get('DESCRIPTION', '')), str(component.get('LOCATION', '')),
+            local_start, local_end, not isinstance(raw_start, datetime),
+        )
 
     @staticmethod
     def _format(events: list[_Event]) -> str:
@@ -284,7 +423,7 @@ class CalendarConnector(Connector):
         if end < start:
             raise ValueError('end_date must be on or after start_date')
         calendars = await self._require_calendars()
-        return self._format(self._expand(calendars, self._local(start), self._local(end + timedelta(days=1))))
+        return self._format(await self._expand(calendars, self._local(start), self._local(end + timedelta(days=1))))
 
     def all_feeds_read(self) -> bool:
         """Whether every configured feed has data (fresh or cached) since the last refresh."""
@@ -294,7 +433,7 @@ class CalendarConnector(Connector):
         """All events overlapping a local day."""
         calendars = await self._require_calendars()
         start = self._local(day)
-        events = self._expand(calendars, start, self._local(day + timedelta(days=1)))
+        events = await self._expand(calendars, start, self._local(day + timedelta(days=1)))
         return [
             {
                 'id': event.id,
@@ -311,7 +450,7 @@ class CalendarConnector(Connector):
         """Canvas assignments (UID prefix 'event-assignment-') due in [start, end)."""
         calendars = await self._require_calendars()
         local_start, local_end = self._local(start), self._local(end)
-        events = self._expand(calendars, self._local(local_start.date()), local_end)
+        events = await self._expand(calendars, self._local(local_start.date()), local_end)
         low, high = local_start.astimezone(_UTC), local_end.astimezone(_UTC)
         assignments = []
         for event in events:
@@ -339,12 +478,12 @@ class CalendarConnector(Connector):
     async def upcoming(self, hours: int = 24) -> str:
         calendars = await self._require_calendars()
         now = self._now()
-        return self._format(self._expand(calendars, now, now + timedelta(hours=hours), starts_only=True))
+        return self._format(await self._expand(calendars, now, now + timedelta(hours=hours), starts_only=True))
 
     async def find_event(self, query: str, days: int = 30) -> str:
         calendars = await self._require_calendars()
         now = self._now()
-        occurrences = self._expand(calendars, now, now + timedelta(days=days))
+        occurrences = await self._expand(calendars, now, now + timedelta(days=days))
         term = query.casefold()
         return self._format([
             event for event in occurrences
@@ -356,7 +495,7 @@ class CalendarConnector(Connector):
             calendars = await self._calendars()
             now = self._now()
             end = now + timedelta(minutes=30, microseconds=1)
-            events = self._expand(calendars, now, end, starts_only=True)
+            events = await self._expand(calendars, now, end, starts_only=True)
             if not events:
                 return [], lambda: None
             fired = load_fired_ids(self._fired_path)
@@ -374,7 +513,7 @@ class CalendarConnector(Connector):
 
     async def health(self) -> str:
         calendars = await self._calendars()
-        count = sum(len(calendar.walk('VEVENT')) for calendar in calendars)
+        count = await asyncio.to_thread(self._count_events, calendars)
         status = f'fetched {count} events from {len(calendars)} calendars'
         missing = sum(feed.calendar is None for feed in self._feeds)  # Hausvogt's own events file isn't a feed.
         stale = sum(feed.stale and feed.calendar is not None for feed in self._feeds)
@@ -383,6 +522,10 @@ class CalendarConnector(Connector):
         if stale:
             status += f' ({stale} using cached data)'
         return f'calendar {status}' if missing else f'ok {status}'
+
+    def _count_events(self, calendars):
+        with self._expansion_lock:
+            return sum(len(calendar.walk('VEVENT')) for calendar in calendars)
 
     def tools(self) -> list[Tool]:
         day = {'type': 'string', 'format': 'date'}

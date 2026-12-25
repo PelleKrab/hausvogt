@@ -2798,6 +2798,7 @@ def test_rule_category_fixes_reminders_and_invitations_only():
     assert rule_category(reminder, "no-reply@calendar.proton.me", "", "fyi", "s") == "low"
     # Another sender's "Reminder:" and an urgent Proton reminder keep the model's label.
     assert rule_category(reminder, "billing@bank.test", "", "fyi", "s") == "fyi"
+    assert rule_category(reminder, "first@example.test, second@calendar.proton.test", "", "fyi", "s") == "fyi"
     assert rule_category(reminder, "no-reply@calendar.proton.me", "", "urgent", "s") == "urgent"
 
     invite = item("Invitation: Solstice Lantern Walk")

@@ -371,8 +371,10 @@ class IMAP(SecureHandler):
             prefix += f' INTERNALDATE "{stamp}"'
         if "FLAGS" in spec:
             prefix += f" FLAGS ({' '.join(sorted(mail.flags))})"
+        if "RFC822.SIZE" in spec:
+            prefix += f" RFC822.SIZE {len(mail.raw)}"
         section = re.search(r"BODY(?:\.PEEK)?\[([^\]]*)\]", spec)
-        if not section and "RFC822" not in spec:
+        if not section and ("RFC822" not in spec or "RFC822.SIZE" in spec):
             self.line(prefix + ")")
             return
         field = section[1] if section else ""
@@ -384,6 +386,11 @@ class IMAP(SecureHandler):
                 for value in mail.message.get_all(header, []):
                     headers[header] = str(value)
             data = headers.as_bytes()
+        elif field == "HEADER":
+            data = re.split(rb"\r?\n\r?\n", data, maxsplit=1)[0] + b"\r\n\r\n"
+        if partial := re.search(r"<0\.(\d+)>", spec):
+            data = data[:int(partial[1])]
+            label += "<0>"
         self.server.mail.fetched.append((self.folder, uid, field))
         if ".PEEK" not in spec and not self.readonly and not field and r"\Seen" not in mail.flags:
             self.server.mail.mutations.append(("FETCH SET SEEN", self.folder, uid))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import asyncio
 import base64
+import codecs
 import hashlib
 import imaplib
 import json
@@ -18,9 +19,9 @@ from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
-from email import policy
+from email import errors, policy
 from email.message import EmailMessage, Message
-from email.parser import BytesParser
+from email.parser import BytesFeedParser, BytesHeaderParser
 from email.utils import format_datetime, make_msgid, parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -40,6 +41,7 @@ _UTC = timezone.utc
 _MONTHS = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()
 log = logging.getLogger(__name__)
 _INTERNAL_DATE = re.compile(rb'\bINTERNALDATE "([^"]+)"', re.I)
+_FETCH_SIZE = re.compile(rb'\bRFC822\.SIZE (\d+)\b', re.I)
 _FETCH_UID = re.compile(rb'\bUID (\d+)\b', re.I)
 _FETCH_FLAGS = re.compile(rb'\bFLAGS \(([^)]*)\)', re.I)
 @dataclass(frozen=True)
@@ -92,9 +94,11 @@ _SEARCH_FILLER_WORDS = {
     'in', 'mail', 'me', 'message', 'messages', 'my', 'of', 'on', 'please', 'read', 'show',
     'that', 'the', 'this', 'to', 'you',
 }
-_LIST_HEADERS = '(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])'
+_MAX_HEADER_BYTES = 64 * 1024
+_HEADER_RANGE = f'<0.{_MAX_HEADER_BYTES}>'
+_LIST_HEADERS = f'(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]{_HEADER_RANGE})'
 EMAIL_CHANGED = 'This email changed on the server; run /inbox again'
-_MESSAGE_ID = re.compile(r'<[^<>\s]+>')
+_MESSAGE_ID = re.compile(r'<[\x21-\x3b=\x3f-\x7e]+>')
 _LIST_ENTRY = re.compile(rb'\(([^)]*)\) (?:NIL|"(?:\\.|[^"\\])*") (.+)')
 _BLOCK_TAGS = {'address', 'article', 'br', 'div', 'h1', 'h2', 'h3', 'h4',
                'h5', 'h6', 'hr', 'li', 'p', 'pre', 'section', 'table', 'tr'}
@@ -115,12 +119,13 @@ _MAX_CSS_MERGES = 500_000_000
 _MAX_INLINED_CHARS = 2 * 1024 * 1024
 _HTML_OMITTED = '[HTML body omitted because it could not be safely processed.]'
 _CSS_COMMENT = re.compile(r'/\*.*?(?:\*/|\Z)', re.DOTALL)
-_DATA_URI = re.compile(r'''data:[^"'\s<>()]{1000,}''', re.IGNORECASE)
+_DATA_URI = re.compile('data:', re.IGNORECASE)
+_DATA_URI_END = re.compile(r'''["'\s<>()]''')
 _HTML_START_TAG = re.compile(r"""<(?:[^<>"']++|"[^"]*"|'[^']*')*+>""")
 _CSS_ANGLES = {'deg': 360, 'grad': 400, 'rad': math.tau, 'turn': 1}
 _VISIBILITY_VARS = {'display', 'visibility', 'font-size', 'opacity'}
 _CSS_NUMBER = r'[+-]?(?:[0-9]*\.[0-9]+|[0-9]+\.?)(?:[eE][+-]?[0-9]+)?'
-_PATH_POINT = re.compile(rf'[,\s]*([MmLl]?)\s*({_CSS_NUMBER})(?:[\s,]+|(?=[+-]))({_CSS_NUMBER})')
+_PATH_POINT = re.compile(rf'[,\s]*+([MmLl]?)\s*+({_CSS_NUMBER})(?:[\s,]++|(?=[+-]))({_CSS_NUMBER})')
 
 
 def _inline_style(style):
@@ -393,13 +398,13 @@ def _hides_element(tag, style):
         or any(collapses_scale(arg)
                for token in transforms for fn in ('scale', 'scalex', 'scaley', 'scale3d')
                for arg in function_args(token, fn)[:2])
+        or any(far_offscreen(arg)
+               for token in transforms for fn in ('translate', 'translatex', 'translatey')
+               for arg in function_args(token, fn))
         or (positioned and (
             min(number('left')[0], number('top')[0]) < 0
             or any((px := _to_px(*number(prop))) is not None and abs(px) > 1000
                    for prop in ('left', 'right', 'top', 'bottom'))
-            or any(far_offscreen(arg)
-                   for token in transforms for fn in ('translate', 'translatex', 'translatey')
-                   for arg in function_args(token, fn))
         ))
         or any((px := _to_px(*numeric_value(token))) is not None and px < -1000
                for prop in ('margin', 'margin-left', 'margin-right', 'margin-top', 'margin-bottom')
@@ -475,8 +480,29 @@ class _HTMLBudget(HTMLParser):
                 pass
 
 
+def _without_inline_data(html):
+    parts = []
+    start = search_from = 0
+    remaining = _MAX_HTML_CHARS
+    while match := _DATA_URI.search(html, search_from, start + remaining + 5):
+        delimiter = _DATA_URI_END.search(html, match.end())
+        search_from = delimiter.start() if delimiter else len(html)
+        if search_from - match.end() >= 1000:
+            remaining -= match.start() - start + len('data:,')
+            if remaining < 0:
+                raise _HTMLLimit
+            parts.extend((html[start:match.start()], 'data:,'))
+            start = search_from
+    if len(html) - start > remaining:
+        raise _HTMLLimit
+    if not parts:
+        return html
+    parts.append(html[start:])
+    return ''.join(parts)
+
+
 def _inline_html(html):
-    html = _DATA_URI.sub('data:,', html)
+    html = _without_inline_data(html)
     budget = _HTMLBudget(html, _MAX_HTML_CHARS, _MAX_HTML_ELEMENTS)
     source = BeautifulSoup(html, 'html.parser')
     formatter = source.formatter_for_name('minimal')
@@ -627,17 +653,93 @@ def _decode_body(part: EmailMessage) -> str:
     for encoding in (charset, 'utf-8', 'windows-1252'):
         if encoding:
             try:
+                if codecs.lookup(encoding).name in {'punycode', 'idna'}:
+                    continue
                 return payload.decode(encoding)
             except (LookupError, UnicodeError):
                 continue
     return payload.decode('utf-8', errors='replace')
 
 
+_MAX_MAIL_BYTES = 40 * 1024 * 1024
+_MAX_PLAIN_CHARS = 1024 * 1024
+_MAX_MAIL_LINE_ENDINGS = 1_500_000
+_MAX_TOTAL_HEADER_BYTES = 256 * 1024
+_MAX_MIME_PARTS = 512
+_MAX_MIME_DEPTH = 32
+_EMAIL_OMITTED = '[Email body omitted because it could not be safely processed.]'
+_MAIL_ERRORS = (errors.MessageError, ValueError, LookupError, TypeError, OverflowError, RecursionError, AssertionError)
+_ADDRESS_HEADERS = {'from', 'to', 'cc', 'bcc', 'reply-to', 'sender'}
+_READ_HEADERS = _ADDRESS_HEADERS | {
+    'subject', 'date', 'message-id', 'references', 'in-reply-to', 'list-unsubscribe',
+}
+
+
+class _MailLimit(ValueError):
+    pass
+
+
+class _MailPolicy(policy.EmailPolicy):
+    recover = False
+
+    def header_source_parse(self, lines):
+        name = lines[0].partition(':')[0].lower()
+        if name in _READ_HEADERS or name.startswith('content-'):
+            limit = 32768 if name in _ADDRESS_HEADERS or name == 'references' else 8192
+            if sum(map(len, lines)) > limit or sum(line.count('=?') for line in lines) > 256:
+                if self.recover:
+                    return 'X-Header-Omitted', ''
+                raise _MailLimit()
+        return super().header_source_parse(lines)
+
+
+_MAIL_POLICY = _MailPolicy()
+
+
+class _MailParser(BytesFeedParser):
+    def __init__(self):
+        super().__init__(policy=_MAIL_POLICY)
+        self.parts = 0
+        self.header_bytes = 0
+
+    def _new_message(self):
+        self.parts += 1
+        if self.parts > _MAX_MIME_PARTS or len(self._msgstack) >= _MAX_MIME_DEPTH:
+            raise _MailLimit()
+        super()._new_message()
+
+    def _parse_headers(self, lines):
+        length = sum(map(len, lines))
+        self.header_bytes += length
+        if length > _MAX_HEADER_BYTES or self.header_bytes > _MAX_TOTAL_HEADER_BYTES:
+            raise _MailLimit()
+        super()._parse_headers(lines)
+
+
+def _safe_headers(raw: bytes) -> Message:
+    try:
+        prefix = raw[:_MAX_HEADER_BYTES]
+        if len(raw) > len(prefix):
+            prefix = prefix[:max(prefix.rfind(b'\r'), prefix.rfind(b'\n')) + 1]
+        return BytesHeaderParser(policy=_MAIL_POLICY.clone(recover=True)).parsebytes(prefix)
+    except _MAIL_ERRORS:
+        return EmailMessage()
+
+
 def _header(message: Message, name: str) -> str:
     try:
-        return str(message.get(name, ''))
-    except (ValueError, IndexError):
-        return str(next((value for key, value in message.raw_items() if key.lower() == name.lower()), ''))
+        value = str(message.get(name, ''))
+    except _MAIL_ERRORS:
+        raw = next((value for key, value in message.raw_items() if key.lower() == name.lower()), '')
+        value = ' '.join(str(raw).split())[:500]
+    return value.encode('utf-8', 'replace').decode('utf-8')
+
+
+def parsed_address(value: str) -> str:
+    try:
+        return parseaddr(value)[1]
+    except RecursionError:
+        return ''
 
 
 def clean_body(body: str, *, html: bool = False) -> str:
@@ -648,14 +750,33 @@ def clean_body(body: str, *, html: bool = False) -> str:
 
 def parse_email(raw: bytes, uid: int, folder: str = 'INBOX', uidvalidity: int = 0) -> Item:
     """Decode mail into plain text and metadata without any mailbox operations."""
-    message = BytesParser(policy=policy.default).parsebytes(raw)
-    part = message.get_body(preferencelist=('plain', 'html'))
-    body = _decode_body(part) if part is not None else ''
-    body = clean_body(body, html=part is not None and part.get_content_type() == 'text/html')
+    try:
+        if len(raw) > _MAX_MAIL_BYTES or raw.count(b'\n') + raw.count(b'\r') > _MAX_MAIL_LINE_ENDINGS:
+            raise _MailLimit()
+        parser = _MailParser()
+        for offset in range(0, len(raw), _MAX_HEADER_BYTES):
+            parser.feed(raw[offset:offset + _MAX_HEADER_BYTES])
+        message = parser.close()
+        part = message.get_body(preferencelist=('plain', 'html'))
+        body = _decode_body(part) if part is not None else ''
+        is_html = part is not None and part.get_content_type() == 'text/html'
+        if not is_html and len(body) > _MAX_PLAIN_CHARS:
+            raise _MailLimit()
+        body = clean_body(body, html=is_html)
+        return _mail_item(message, trim_reply(body)[:4000], uid, folder, uidvalidity)
+    except _MAIL_ERRORS:
+        return _omitted_email(raw, uid, folder, uidvalidity)
+
+
+def _omitted_email(raw, uid, folder, uidvalidity):
+    return _mail_item(_safe_headers(raw), _EMAIL_OMITTED, uid, folder, uidvalidity)
+
+
+def _mail_item(message, body, uid, folder, uidvalidity):
     sender = _header(message, 'From')
     subject = _header(message, 'Subject')
     ref = f'{folder}:{uidvalidity}:{uid}'
-    return Item('email', ref, f'{sender}: {subject}', trim_reply(body)[:4000], {
+    return Item('email', ref, f'{sender}: {subject}', body, {
         'from': sender,
         'subject': subject,
         'to': _header(message, 'To'),
@@ -893,13 +1014,27 @@ def _fetch(imap, uid: int, spec: str = '(UID FLAGS INTERNALDATE BODY.PEEK[])'):
     return None
 
 
+def _fetch_mail(imap, uid: int):
+    data = _require_ok(imap.uid('FETCH', _uid_arg(uid), '(UID RFC822.SIZE)'), 'UID FETCH') or []
+    for entry in data:
+        if isinstance(entry, bytes) and (matched_uid := _FETCH_UID.search(entry)) and int(matched_uid[1]) == uid:
+            size = _FETCH_SIZE.search(entry)
+            if size is None:
+                raise imaplib.IMAP4.error('UID FETCH did not report RFC822.SIZE')
+            oversized = int(size[1]) > _MAX_MAIL_BYTES
+            fetched = (_fetch(imap, uid, f'(UID FLAGS INTERNALDATE BODY.PEEK[HEADER]{_HEADER_RANGE})')
+                       if oversized else _fetch(imap, uid))
+            return fetched, oversized
+    return None, False
+
+
 def _message_time(header: bytes, raw: bytes) -> datetime | None:
     internal = _INTERNAL_DATE.search(header)
     try:
         if internal:
             value = internal[1].decode('ascii').replace('-', ' ', 2)
         else:
-            value = BytesParser(policy=policy.default).parsebytes(raw, headersonly=True).get('Date')
+            value = _header(_safe_headers(raw), 'Date')
         instant = parsedate_to_datetime(str(value))
         return instant.replace(tzinfo=_UTC) if instant.tzinfo is None else instant
     except (ValueError, TypeError):
@@ -1005,15 +1140,16 @@ class EmailConnector(Connector):
                 candidates = iter(uids)
             items = []
             for uid in candidates:
-                fetched = _fetch(imap, uid)
+                fetched, oversized = _fetch_mail(imap, uid)
                 if fetched is not None:
                     header, raw = fetched
                     instant = _message_time(header, raw)
                     flags = _FETCH_FLAGS.search(header)
                     seen = flags is not None and rb'\seen' in flags[1].lower().split()
-                    if not seen and (instant is not None and since <= instant.timestamp() <= now.timestamp()
-                                     if first else instant is None or instant.timestamp() >= since):
-                        items.append(parse_email(raw, uid, uidvalidity=validity))
+                    if not seen and (instant is None or (instant.timestamp() >= since
+                                     and (not first or instant <= now))):
+                        decode = _omitted_email if oversized else parse_email
+                        items.append(decode(raw, uid, 'INBOX', validity))
                 if first and len(items) == 50:
                     break
             updated = max(watermark, max(uids, default=0))
@@ -1043,7 +1179,7 @@ class EmailConnector(Connector):
             headers = {}
             for response, raw in _fetch_literals(imap, ','.join(map(_uid_arg, batch)), _LIST_HEADERS):
                 if matched := _FETCH_UID.search(response):
-                    headers[int(matched[1])] = BytesParser(policy=policy.default).parsebytes(raw, headersonly=True)
+                    headers[int(matched[1])] = _safe_headers(raw)
             for uid in batch:
                 if uid in headers:
                     message = headers[uid]
@@ -1099,10 +1235,11 @@ class EmailConnector(Connector):
                     raise _EmailChanged()  # An invented UID names no message.
             else:
                 folder, validity, uid = _select_ref(imap, ref, readonly=True)
-            fetched = _fetch(imap, uid)
+            fetched, oversized = _fetch_mail(imap, uid)
             if fetched is None:
                 raise _EmailChanged()
-            return json.dumps(asdict(parse_email(fetched[1], uid, folder, validity)), ensure_ascii=False)
+            decode = _omitted_email if oversized else parse_email
+            return json.dumps(asdict(decode(fetched[1], uid, folder, validity)), ensure_ascii=False)
 
     async def read_email(self, ref: str, strict: bool = False) -> str:
         try:
@@ -1112,7 +1249,7 @@ class EmailConnector(Connector):
 
     def _unsubscribe_header(self, sender: str) -> str:
         """The List-Unsubscribe header of the sender's newest mail in the inbox or Hausvogt Low. Headers only."""
-        target = (parseaddr(sender)[1] or sender.strip()).casefold()
+        target = (parsed_address(sender) or sender.strip()).casefold()
         if not target:
             return ''
         with self._imap() as imap:
@@ -1121,11 +1258,11 @@ class EmailConnector(Connector):
                 if status != 'OK':
                     continue
                 for uid in list(reversed(self._search(imap, 'FROM', _quote(sender))))[:10]:
-                    fetched = _fetch(imap, uid, '(UID BODY.PEEK[HEADER.FIELDS (FROM LIST-UNSUBSCRIBE)])')
+                    fetched = _fetch(imap, uid, f'(UID BODY.PEEK[HEADER.FIELDS (FROM LIST-UNSUBSCRIBE)]{_HEADER_RANGE})')
                     if not fetched:
                         continue
-                    headers = BytesParser(policy=policy.default).parsebytes(fetched[1], headersonly=True)
-                    if parseaddr(_header(headers, 'From'))[1].casefold() != target:
+                    headers = _safe_headers(fetched[1])
+                    if parsed_address(_header(headers, 'From')).casefold() != target:
                         continue
                     value = _header(headers, 'List-Unsubscribe')
                     if value:
@@ -1281,10 +1418,10 @@ class EmailConnector(Connector):
     @staticmethod
     def _thread(message, ref, imap):
         _, _, uid = _select_ref(imap, ref, readonly=True)
-        fetched = _fetch(imap, uid, '(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID REFERENCES IN-REPLY-TO)])')
+        fetched = _fetch(imap, uid, f'(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID REFERENCES IN-REPLY-TO)]{_HEADER_RANGE})')
         if fetched is None:
             raise _EmailChanged()
-        parent = BytesParser(policy=policy.default).parsebytes(fetched[1], headersonly=True)
+        parent = _safe_headers(fetched[1])
         parent_id = _MESSAGE_ID.search(_header(parent, 'Message-ID'))
         if parent_id is not None:
             references = _MESSAGE_ID.findall(_header(parent, 'References'))

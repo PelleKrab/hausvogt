@@ -685,7 +685,8 @@ class Memory:
 
     def unsubscribe_senders(self, since: float, limit: int | None = 15):
         """Low-priority senders for the weekly unsubscribe list, prioritizing mailto-only senders."""
-        rows = [row for row in self.low_senders(since) if self.sender_rule(row["sender"]) != "keep"]
+        rows = [row for row in self.low_senders(since)
+                if sender_identity(row["sender"])[0] and self.sender_rule(row["sender"]) != "keep"]
         rows.sort(key=lambda row: not row["unsubscribe"].lower().startswith("mailto:"))
         return rows if limit is None else rows[:limit]
 
@@ -745,10 +746,9 @@ class Memory:
 
     def sender_rule(self, sender: str) -> str:
         """'keep', 'low', or '' for an address. A domain keep also protects against a learned low."""
-        address = sender.strip().lower()
+        address, domain = sender_identity(sender)
         if not address:
             return ""
-        domain = address.rpartition("@")[2]
         rows = {row["pattern"]: row for row in self._rows(
             "SELECT pattern, rule, learned_low FROM senders WHERE pattern IN (?, ?) AND rule != ''", address, domain)}
         exact, domain_row = rows.get(address), rows.get(domain)
@@ -759,7 +759,7 @@ class Memory:
 
     def note_archive(self, sender: str) -> bool:
         """Count an owner archive; return True when the sender just became low priority."""
-        address = sender.strip().lower()
+        address, _ = sender_identity(sender)
         if not address or self.sender_rule(address) == "keep":
             return False
         self._write("""INSERT INTO senders (pattern, archives) VALUES (?, 1)
